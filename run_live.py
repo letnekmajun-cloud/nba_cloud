@@ -202,6 +202,9 @@ def _run(args: argparse.Namespace) -> None:
             continue
         with open(args.out, "a", encoding="utf-8") as f:
             f.write(json.dumps(result, ensure_ascii=False) + "\n")
+        # 机器档同时入 analysis 库（自动对账的预测源）
+        from nba_data.grading import record_prediction
+        record_prediction(game.game_id, utc_iso(now), json.dumps(result, ensure_ascii=False))
         # 人类可读报告：打印 + 追加到 reports/分析_<ET日期>.md
         try:
             report = render_game_report(result, mk, game, meta)

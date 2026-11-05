@@ -25,6 +25,10 @@ if (-not $mergeLine) { $mergeLine = ($syncOut.Trim() -split "`r?`n")[-1] }
 $statusOut = & cmd /c "python collector.py status 2>&1" | Out-String
 $lastLine = ($statusOut | Select-String 'last_collect').Line
 
+# ---- 2b. 今晚之前的战绩自动对账（比分已在库的游戏）----
+$recordLine = & cmd /c 'python -m nba_data.grading --summary-ascii' | Out-String
+if ($recordLine) { $recordLine = ($recordLine -split "`r?`n" | Select-String 'RECORD').Line }
+
 # ---- 3. 组装消息并弹窗 ----
 $syncNote = if ($syncOk) { "OK  云端数据已合入：$mergeLine" }
             else { "FAIL  云端同步失败（检查你的代理是否已运行；稍后手动跑一次 sync_cloud.bat 即可）" }
@@ -32,7 +36,7 @@ $heartNote = if ($lastLine) { "OK  $lastLine" }
              else { "unknown  没有读到心跳（首次开机属正常，30 分钟后自动出现）" }
 
 $now = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$msg = "开机例行完成（$now）`n`n① 云端同步：$syncNote`n`n② 采集自检：$heartNote`n`n③ 每晚 20:00 自动分析，报告届时会再次弹窗提醒。"
+$msg = "开机例行完成（$now）`n`n① 云端同步：$syncNote`n`n② 采集自检：$heartNote`n`n③ 近期预测战绩：$recordLine`n`n④ 每晚 20:00 自动分析，报告届时会再次弹窗提醒。"
 # 消息由包装脚本的 stdout 重定向进 logs\kickoff.log，这里不再重复写文件
 Write-Output $msg
 Show-Popup $msg "NBA 预测系统 · 开机例行"

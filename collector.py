@@ -73,10 +73,11 @@ def cmd_games(store: Store, lookback: int = 1, lookahead: int = 2) -> None:
 
 def cmd_results(store: Store, days: int = 3) -> None:
     """回填/增量更新完赛比分（status=post）。首次建仓建议 --days 45。
-    顺带把历史日期的 games 也补进库（rest/背靠背计算需要它们）。"""
+    顺带把历史日期的 games 也补进库（rest/背靠背计算需要它们）。
+    含今天（ET 日期偏移 0 分），保证当天完赛/滚球中的比分晚间可见。"""
     et = et_now()
     n_games = 0
-    for off in range(-days, 0):
+    for off in range(-days, 1):
         d = et.date() + timedelta(days=off)
         try:
             evs = espn.fetch_scoreboard(d.strftime("%Y%m%d"))
@@ -92,8 +93,16 @@ def cmd_results(store: Store, days: int = 3) -> None:
                 store.upsert_result(g["game_id"], g["score_home"], g["score_away"])
         time.sleep(0.4)
     n_res = store.con.execute("SELECT COUNT(*) n FROM results").fetchone()["n"]
-    print(f"results: upserted {n_games} game(s) from {days} ET date(s); "
+    print(f"results: upserted {n_games} game(s) from {days + 1} ET date(s); "
           f"results table now has {n_res} game(s)")
+    # 自动对账：新比分入库后立即结算待账预测
+    try:
+        from nba_data.grading import grade_pending
+        n = grade_pending(store)
+        if n:
+            print(f"grading: settled {n} bet(s)")
+    except Exception as e:
+        print(f"grading: failed {type(e).__name__} {e}")
 
 
 def cmd_summaries(store: Store, hours: int = 36) -> None:
