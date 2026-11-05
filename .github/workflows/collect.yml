@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install deps
-        run: pip install pdfplumber
+        run: pip install pdfplumber pydantic
       - name: Collect
         run: |
           python collector.py games
