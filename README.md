@@ -163,10 +163,13 @@ python collector.py status
 全自动：登录触发采集（30 分钟一次）；每晚 20:00 `nba_analyze` 自动分析
 并写 `reports\analysis_<当日>.md`。开关机动作不需要任何配置触发。
 
-建议手动（17:00 开机后，各约 1 分钟）：
+建议手动（17:00 开机后，各约 1 分钟）：现在也自动化了——
+`daily_kickoff`（登录触发）：合并云端数据 + 自检 + **屏幕弹窗汇报**；
+20:00 分析完成时同样**弹窗通知**，弹窗内可选"立即打开完整报告"。
+
 ```bat
-sync_cloud.bat                  :: 合并关机期间云端 Actions 采集的数据（幂等）
-python collector.py status      :: 心跳自检（last_collect 应 <30 分钟）
+sync_cloud.bat                  :: 手动兜底（若弹窗提示云端同步失败）
+python collector.py status      :: 手动兜底自检
 ```
 晚上 20:00 后：读 `reports\analysis_*.md`；对照开奖记录 bet 成色。
 异常排查：`logs\collect.log` / `logs\analyze.log` / Actions 页。

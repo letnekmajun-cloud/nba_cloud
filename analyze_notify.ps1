@@ -1,0 +1,32 @@
+﻿# Analyze-then-notify (called by nba_analyze task at 20:00).
+# This file MUST be saved as UTF-8 with BOM (PowerShell 5.1 requirement).
+
+$ErrorActionPreference = "Continue"
+Set-Location C:\nba_forecast
+if (-not (Test-Path logs)) { New-Item -ItemType Directory -Path logs | Out-Null }
+Add-Type -AssemblyName PresentationFramework
+
+# ---- 1. 跑分析（日志照旧进 analyze.log）----
+& cmd /c '"C:\Users\cn1st\AppData\Local\Programs\Python\Python314\python.exe" run_live.py --hours 36 >> logs\analyze.log 2>&1'
+
+# ---- 2. 汇总今日报告 ----
+$today = Get-Date -Format "yyyy-MM-dd"
+$reportPath = "reports\analysis_$today.md"
+$nGames = 0
+$nBets = 0
+$reportLine = "今日尚未生成报告（可能今天没有 36h 窗口内的比赛，属正常）"
+if (Test-Path $reportPath) {
+    $text = (Get-Content $reportPath -Encoding UTF8 -Raw)
+    $nGames = ([regex]::Matches($text, "^## ", [System.Text.RegularExpressions.RegexOptions]::Multiline)).Count
+    $nBets  = ([regex]::Matches($text, "Kelly 仓位 +\d")).Count
+    $reportLine = "今日分析覆盖 $nGames 场，下注建议 $nBets 条"
+}
+
+$msg = "NBA 自动分析完成（$(Get-Date -Format 'HH:mm'))`n`n$reportLine`n" +
+       "报告文件：$reportPath`n`n要现在打开完整报告吗？"
+Write-Output $msg | Out-File -FilePath "logs\notify.log" -Append -Encoding utf8
+
+$ans = [System.Windows.MessageBox]::Show($msg, "NBA 预测系统 · 20:00 报告", 'YesNo', 'Information')
+if ($ans -eq 'Yes' -and (Test-Path $reportPath)) {
+    Start-Process notepad.exe $reportPath
+}

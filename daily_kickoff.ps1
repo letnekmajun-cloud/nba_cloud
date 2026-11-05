@@ -1,0 +1,38 @@
+﻿# Daily kickoff (at logon): merge cloud data, self-check, popup results.
+# This file MUST be saved as UTF-8 with BOM (PowerShell 5.1 requirement).
+
+$ErrorActionPreference = "Continue"
+Set-Location C:\nba_forecast
+if (-not (Test-Path logs)) { New-Item -ItemType Directory -Path logs | Out-Null }
+Add-Type -AssemblyName PresentationFramework
+
+function Show-Popup($msg, $title) {
+    [System.Windows.MessageBox]::Show($msg, $title, 'OK', 'Information') | Out-Null
+}
+
+# ---- 1. 合并云端数据（代理若未就绪，45 秒后重试一次）----
+$syncOut = ""
+$syncOk = $false
+for ($i = 1; $i -le 2; $i++) {
+    $syncOut = cmd /c "sync_cloud.bat 2>&1" | Out-String
+    if ($LASTEXITCODE -eq 0) { $syncOk = $true; break }
+    Start-Sleep -Seconds 45
+}
+$mergeLine = ($syncOut | Select-String '\+\d+').Line | Select-Object -First 1
+if (-not $mergeLine) { $mergeLine = ($syncOut.Trim() -split "`r?`n")[-1] }
+
+# ---- 2. 数据自检 ----
+$statusOut = & cmd /c "python collector.py status 2>&1" | Out-String
+$lastLine = ($statusOut | Select-String 'last_collect').Line
+
+# ---- 3. 组装消息并弹窗 ----
+$syncNote = if ($syncOk) { "OK  云端数据已合入：$mergeLine" }
+            else { "FAIL  云端同步失败（检查你的代理是否已运行；稍后手动跑一次 sync_cloud.bat 即可）" }
+$heartNote = if ($lastLine) { "OK  $lastLine" }
+             else { "unknown  没有读到心跳（首次开机属正常，30 分钟后自动出现）" }
+
+$now = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+$msg = "开机例行完成（$now）`n`n① 云端同步：$syncNote`n`n② 采集自检：$heartNote`n`n③ 每晚 20:00 自动分析，报告届时会再次弹窗提醒。"
+# 消息由包装脚本的 stdout 重定向进 logs\kickoff.log，这里不再重复写文件
+Write-Output $msg
+Show-Popup $msg "NBA 预测系统 · 开机例行"

@@ -1,4 +1,4 @@
-# Register the NBA data collector scheduled task (current user, no admin needed).
+﻿# Register the NBA data collector scheduled task (current user, no admin needed).
 # Strategy: plain `schtasks /create` (native indefinite 30-min repetition, no XML
 # encoding traps, no PS5.1 Repetition pitfalls), action points at run_collect.bat.
 # Then patch StartWhenAvailable=True via Set-ScheduledTask so missed runs
@@ -26,13 +26,26 @@ schtasks /create /tn nba_analyze /tr "C:\nba_forecast\run_analyze.bat" `
 
 $task2 = Get-ScheduledTask -TaskName nba_analyze
 $settings2 = $task2.Settings
-$settings2.StartWhenAvailable = $true
-$settings2.WakeToRun = $false
+$settings2.StartWhenAvailable = $true   # 错过（如睡着）在下次唤醒时补跑
+$settings2.WakeToRun = $false           # 不为分析唤醒硬件（省 LLM 预算）
 $settings2.DisallowStartIfOnBatteries = $false
 $settings2.StopIfGoingOnBatteries = $false
 Set-ScheduledTask -TaskName nba_analyze -Settings $settings2 | Out-Null
 
+# ---- daily_kickoff: at log on, merge cloud data + self check + popup ----
+# (schtasks /sc onlogon requires elevation; Register-ScheduledTask for the
+#  current user does not)
+$t3 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$a3 = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c C:\nba_forecast\run_kickoff.bat" `
+    -WorkingDirectory "C:\nba_forecast"
+$settings3 = New-ScheduledTaskSettingsSet -StartWhenAvailable `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName daily_kickoff `
+    -Action $a3 -Trigger $t3 -Settings $settings3 `
+    -Description "boot kickoff: sync cloud + self check + popup" | Out-Null
+
 schtasks /query /tn nba_collect /fo LIST
 schtasks /query /tn nba_analyze /fo LIST
+schtasks /query /tn daily_kickoff /fo LIST
 schtasks /run /tn nba_collect
-Write-Output "Registered (and triggered) nba_collect; nba_analyze fires daily 20:00 (log: logs\analyze.log)."
+Write-Output "Registered: nba_collect / nba_analyze / daily_kickoff."
