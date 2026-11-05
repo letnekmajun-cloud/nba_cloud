@@ -154,14 +154,18 @@ python collector.py status
 已知风险：Actions 的 cron 可能延迟几分钟；仓库历史每月增长（快照提交），
 数月后可清理或加 LFS；NBA 官方源在 Actions 美国 IP 下反而全部解锁。
 
-## 每日例行（开机后的你的动作清单）
+## 每日例行（实际作息：北京 17:00-次日 08:00 开机，08:00-17:00 关机）
 
-全自动（无需动作）：登录触发采集（30 分钟一次全天候）；睡眠时段 WakeToRun；
-每晚 20:00 `nba_analyze` 自动分析并写 `reports\analysis_<当日>.md`。
+开机窗口覆盖 ET 04:00-19:00：美国白天新闻、17:30 ET 官方伤病报告、
+19:00 ET 前的盘口移动与分数全部在窗口内 → 20:00 分析原料零缺口。
+关机窗口（=NBA 比赛时段）由 GitHub Actions 每小时云端兜底。
 
-建议手动（各约 1 分钟）：
+全自动：登录触发采集（30 分钟一次）；每晚 20:00 `nba_analyze` 自动分析
+并写 `reports\analysis_<当日>.md`。开关机动作不需要任何配置触发。
+
+建议手动（17:00 开机后，各约 1 分钟）：
 ```bat
-sync_cloud.bat                  :: 合并离线期间云端 Actions 采集的数据（幂等）
+sync_cloud.bat                  :: 合并关机期间云端 Actions 采集的数据（幂等）
 python collector.py status      :: 心跳自检（last_collect 应 <30 分钟）
 ```
 晚上 20:00 后：读 `reports\analysis_*.md`；对照开奖记录 bet 成色。
