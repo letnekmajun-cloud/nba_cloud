@@ -11,13 +11,15 @@
   真实环境变量可覆盖 .env 中的同名键。
   用 `python nba_llm_pipeline.py --list-models` 查可用模型。
 
-输出：逐场打印 JSON 并追加到 results.jsonl（UTF-8）。
+输出：每场生成中文人话报告（打印 + reports\analysis_<ET日期>.md）；
+机器档照常追加 results.jsonl（加 --json 可同时打印）。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 
 # .env 必须在导入 nba_llm_pipeline 之前加载：该模块在 import 时读 OPENCODE_* 环境变量
@@ -25,10 +27,15 @@ from nba_data.dotenv import load_dotenv
 
 load_dotenv()
 
+# 控制台/重定向日志统一 UTF-8 + 容错（Windows GBK 控制台遇到 "−" 之类字符会直接崩）
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
 import nba_llm_pipeline as pipe
 from nba_data.baseline import MarketBaseline
 from nba_data.provider import MarketDataMissing, StoreProvider
 from nba_data.ratings import NotEnoughData, PowerRatingsBaseline
+from nba_data.report import render_game_report
 from nba_data.store import Store
 from nba_data.util import in_et, parse_iso, utc_iso
 
@@ -70,10 +77,11 @@ def pick_llm(fake: bool):
 
 
 def pick_baseline(store: Store, which: str, now: datetime, model_weight: float | None):
-    """ratings = 独立力量评级基线（真实观点源）；market = 去水盘口占位（永远与市场共识）。"""
+    """ratings = 独立力量评级基线（真实观点源）；market = 去水盘口占位（永远与市场共识）。
+    返回 (baseline, label)。"""
     if which == "market":
         print("baseline: MarketBaseline (market consensus -- never disagrees with the market)")
-        return MarketBaseline(store)
+        return MarketBaseline(store), "MarketBaseline"
     try:
         b = PowerRatingsBaseline(store)
         # 用当前时刻试拟合一次：数据不足立即降级为 market
@@ -84,12 +92,12 @@ def pick_baseline(store: Store, which: str, now: datetime, model_weight: float |
     except NotEnoughData as e:
         print(f"baseline: PowerRatingsBaseline unavailable ({e}) -> MarketBaseline fallback")
         print("          run `python collector.py results --results-days 45` to backfill scores")
-        return MarketBaseline(store)
+        return MarketBaseline(store), "MarketBaseline"
     if model_weight is not None:
         pipe.W.update({"p": model_weight, "spread": model_weight, "total": model_weight})
         print(f"fusion weight: model {model_weight} / market {round(1 - model_weight, 2)} "
               f"(placeholder -- fit by backtest)")
-    return b
+    return b, "PowerRatingsBaseline"
 
 
 def main() -> None:
@@ -107,13 +115,17 @@ def main() -> None:
     ap.add_argument("--fake-market", action="store_true",
                     help="盘口缺失时注入演示盘口（链路验证用）")
     ap.add_argument("--out", default="results.jsonl")
+    ap.add_argument("--json", action="store_true",
+                    help="同时打印机器 JSON（默认只输出人类可读报告，机器档照常写 results.jsonl）")
     args = ap.parse_args()
 
     store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
     now = datetime.now(timezone.utc)
     provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
-    baseline = pick_baseline(store, args.baseline, now, args.model_weight)
+    baseline, baseline_label = pick_baseline(store, args.baseline, now, args.model_weight)
     llm = pick_llm(args.fake_llm)
+    meta = {"baseline": baseline_label, "model_weight": args.model_weight,
+            "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
 
     if args.game_id:
         r = store.game_by_id(args.game_id)
@@ -131,6 +143,7 @@ def main() -> None:
         game = pipe.Game(game_id=r["game_id"], home=r["home"], away=r["away"],
                          tipoff=parse_iso(r["tipoff_utc"]))
         # 数据可用性预检
+        mk = None
         try:
             mk = provider.inner.market(game, now)
             mk_tag = (f"market OK spread={mk['spread_line']} total={mk['total_line']} "
@@ -156,9 +169,23 @@ def main() -> None:
             continue
         with open(args.out, "a", encoding="utf-8") as f:
             f.write(json.dumps(result, ensure_ascii=False) + "\n")
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        # 人类可读报告：打印 + 追加到 reports/分析_<ET日期>.md
+        try:
+            report = render_game_report(result, mk, game, meta)
+        except Exception as e:
+            report = f"(report generation failed: {type(e).__name__} {e})"
+            print(report)
+        report_dir = os.path.join("reports")
+        os.makedirs(report_dir, exist_ok=True)
+        report_path = os.path.join(report_dir, f"analysis_{in_et(now):%Y-%m-%d}.md")
+        with open(report_path, "a", encoding="utf-8-sig") as f:
+            f.write(report + "\n---\n\n")
+        print(report)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         n_bets = len(result.get("bets", []))
-        print(f"  -> done, {n_bets} bet suggestion(s), appended to {args.out}\n")
+        print(f"  -> done, {n_bets} bet suggestion(s). "
+              f"machine record -> {args.out}; report -> {report_path}\n")
 
 
 if __name__ == "__main__":

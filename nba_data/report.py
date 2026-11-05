@@ -1,0 +1,133 @@
+"""人类可读的分析报告。run_live 每处理完一场比赛生成一段中文 markdown。
+
+设计目标：不读代码的人（30 秒内）能回答三个问题——
+  1. 模型的独立观点是什么？与市场差多少？
+  2. LLM 有没有提出修正？依据与信息盲区是什么？
+  3. 今天有几条下注建议？各自的赔率/优势/Kelly 仓位是多少？
+"""
+from __future__ import annotations
+
+from nba_llm_pipeline import devig_two_way
+
+from .teams import TEAMS
+from .util import in_et
+
+PICK_ZH = {"home": "主队", "away": "客队", "over": "大分", "under": "小分"}
+MKT_ZH = {"moneyline": "独赢", "spread": "让分", "total": "大小分"}
+
+
+def _team(tc: str) -> str:
+    t = TEAMS.get(tc)
+    return f"{t['full']}（{tc}）" if t else tc
+
+
+def render_game_report(result: dict, market: dict | None, game, meta: dict) -> str:
+    lines: list[str] = []
+    base = result.get("baseline", {})
+    pred = result.get("prediction", {})
+    agg = result.get("aggregation", {})
+    bets = result.get("bets", [])
+    gaps = result.get("data_gaps", [])
+    conflicts = result.get("conflicts", [])
+    home, away = game.home, game.away
+
+    lines.append(f"## {_team(away)} @ {_team(home)}")
+    lines.append(f"- 开赛（ET）：{in_et(game.tipoff):%m-%d %H:%M}｜场次 {game.game_id}")
+
+    # ---- 模型的独立观点 ----
+    lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")
+    if meta.get("baseline") == "PowerRatingsBaseline":
+        for d in base.get("top_drivers", [])[:4]:
+            lines.append(f"- {d}")
+    lines.append(f"- 模型测算：主队胜率 **{base.get('home_win_prob', 0) * 100:.1f}%**，"
+                 f"主队净胜 **{base.get('spread_mean', 0):+.1f} 分**，"
+                 f"总分期望 **{base.get('total_mean', 0):.1f} 分**"
+                 f"（波动 sd：让分 {base.get('spread_sd', '-')}/总分 {base.get('total_sd', '-')}）")
+
+    # ---- 市场 ----
+    mkt_margin = None
+    if market:
+        mkt_margin = -market["spread_line"]
+        ph, _ = devig_two_way(market["home_odds"], market["away_odds"])
+        mv = market.get("move_log") or []
+        open_txt = ""
+        if mv:
+            o = mv[0]
+            open_txt = f"（本地首次快照 {o['time']}：让分 {o['spread']} / 总分 {o['total']}）"
+        lines.append("### 二、市场行情（让分/独赢为主队视角，负数=主队让分；去水后即庄家的公平概率）")
+        lines.append(f"- 报价：让分线 **{market['spread_line']:+.1f}**、"
+                     f"总分线 {market['total_line']}、"
+                     f"独赢赔率 {market['home_odds']}/{market['away_odds']}"
+                     f"{open_txt}")
+        lines.append(f"- 去水后市场观点：主队胜率 **{ph * 100:.1f}%**，"
+                     f"主队需要净胜 **{mkt_margin:+.1f} 分**才算过关")
+
+    # ---- LLM 修正 ----
+    lines.append("### 三、LLM 判断"
+                 f"（A 抽取 {meta.get('model_a', '?')}；B 判断 {meta.get('model_b', '?')}）")
+    note = agg.get("note")
+    if note:
+        lines.append(f"- {note}")
+        lines.append("- 结论：样本不足时保守起见不做任何修正")
+    else:
+        adj = pred.get("adjustments", {})
+        if all(abs(v) < 1e-9 for v in adj.values()):
+            lines.append("- **全程零修正**：B 模型 5 次采样均认为市场已把已知信息消化干净，"
+                         "没有需要叠加的因素（这是克制，不是空转）")
+        else:
+            for k, v in adj.items():
+                if abs(v) <= 1e-9:
+                    continue
+                lines.append(f"- 修正 {k}: {v:+.2f}")
+    if conflicts:
+        lines.append(f"- 来源冲突（未裁决，仅记录）：{conflicts}")
+
+    # ---- 融合最终观点 ----
+    lines.append("### 四、最终观点（融合权重：模型 "
+                 f"{meta.get('model_weight', '?')} / 市场 {round(1 - float(meta.get('model_weight', 0.7)), 2)}）"
+                 )
+    lines.append(f"- 主队胜率 **{pred.get('home_win_prob', 0) * 100:.1f}%**｜"
+                 f"主队净胜 **{pred.get('margin_mean', 0):+.1f} 分**｜"
+                 f"盖盘概率 {pred.get('p_home_cover', 0) * 100:.1f}%｜"
+                 f"大分概率 {pred.get('p_over', 0) * 100:.1f}%")
+
+    if mkt_margin is not None:
+        diff = (pred.get("margin_mean", 0) or 0) - mkt_margin
+        if abs(diff) < 1:
+            line = "模型与市场的让分观点基本一致（差距 <1 分）"
+        elif diff > 0:
+            line = f"模型比市场更看好主队约 **{diff:.1f} 分**"
+        else:
+            line = f"市场比模型更看好主队约 **{abs(diff):.1f} 分**（模型可能漏掉了市场已知的情报，警惕亏损来源）"
+        lines.append(f"- 一句话：{line}")
+
+    # ---- 下注建议 ----
+    lines.append("### 五、下注建议"
+                 "（edge=模型概率-去水市场概率，需 ≥3% 才入选；Kelly 仓位=模型优势×赔率的"
+                 "四分之一，仅为建议比例；赔率 3.0 = 每 100 份本金回收 300）")
+    if not bets:
+        lines.append("- 今天这一场**没有入选**：不改动观点就不下注（由模型与市场的分歧大小决定）")
+    for i, b in enumerate(bets, 1):
+        side = PICK_ZH.get(b["pick"], b["pick"])
+        mk = MKT_ZH.get(b.get("market", ""), b.get("market"))
+        if b["pick"] in ("home", "away"):
+            side = _team(home if b["pick"] == "home" else away)
+        extra = ""
+        if b["market"] == "spread" and market:
+            extra = f"（让分线 {market['spread_line']:+.1f}，主队视角）"
+        elif b["market"] == "total" and market:
+            extra = f"（总分线 {market['total_line']}）"
+        lines.append(f"{i}. **{mk}｜{side}**{extra}：模型 {b['model_p'] * 100:.1f}%，"
+                     f"市场 {b['market_p'] * 100:.1f}%，优势 +{b['edge'] * 100:.1f}pp，"
+                     f"赔率 {b['odds']}，Kelly 仓位 {b['kelly_stake_frac'] * 100:.1f}%")
+
+    # ---- 信息盲区 ----
+    lines.append("### 六、LLM 标注的信息盲区（评估建议可信度时先看这里）")
+    if gaps:
+        for g in gaps:
+            lines.append(f"- {g}")
+    else:
+        lines.append("- 无标注（不保证没有盲区，仅表示模型未发现缺失）")
+
+    lines.append("")
+    return "\n".join(lines)
