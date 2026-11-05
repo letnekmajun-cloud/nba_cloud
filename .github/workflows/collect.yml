@@ -29,6 +29,8 @@ jobs:
       - name: Install deps
         run: pip install pdfplumber pydantic
       - name: Collect
+        env:
+          BDL_API_KEY: ${{ secrets.BDL_API_KEY }}   # 可选：比分兜底/交叉校验；未配置则自动跳过
         run: |
           python collector.py games
           python collector.py results --results-days 10
