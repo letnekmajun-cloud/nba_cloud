@@ -19,6 +19,7 @@ from datetime import datetime
 from nba_llm_pipeline import Game
 
 from nba_data.provider import MarketDataMissing, StoreProvider
+from nba_data.store import Store
 from nba_data.util import UTC, parse_iso, utc_iso
 
 ANALYSIS_DB = os.getenv("NBA_ANALYSIS_DB", "analysis.sqlite")
@@ -31,7 +32,7 @@ CREATE TABLE IF NOT EXISTS predictions(
 CREATE TABLE IF NOT EXISTS bet_ledger(
   game_id TEXT NOT NULL, as_of TEXT NOT NULL, market TEXT, pick TEXT,
   odds REAL, stake REAL, outcome TEXT, profit REAL,
-  score_home REAL, score_away REAL, graded_at TEXT,
+  score_home REAL, score_away REAL, graded_at TEXT, mode TEXT,
   PRIMARY KEY(game_id, as_of, market, pick));
 """
 
@@ -41,7 +42,11 @@ def analysis_db(path: str = ANALYSIS_DB) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(_SCHEMA)
-    con.commit()
+    # 平滑迁移：老库若缺 mode 列，补上（不打断已有数据）
+    cols = [r[1] for r in con.execute("PRAGMA table_info(bet_ledger)")]
+    if "mode" not in cols:
+        con.execute("ALTER TABLE bet_ledger ADD COLUMN mode TEXT")
+        con.commit()
     return con
 
 
@@ -118,6 +123,8 @@ def grade_pending(store) -> int:
         except (MarketDataMissing, Exception):
             continue                            # 无盘口线无法对让分/总分 → 跳过
 
+        adj = (r.get("prediction") or {}).get("adjustments") or {}
+        mode = "zero_adj" if all(abs(v) <= 1e-9 for v in adj.values()) else "llm_adj"
         for b in bets:
             try:
                 o = _outcome(b["market"], b["pick"], sh, sa,
@@ -128,11 +135,11 @@ def grade_pending(store) -> int:
                 profit = _profit(stake, odds, o)
                 con.execute(
                     "INSERT OR IGNORE INTO bet_ledger(game_id, as_of, market, pick, "
-                    "odds, stake, outcome, profit, score_home, score_away, graded_at) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "odds, stake, outcome, profit, score_home, score_away, graded_at, mode) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (p["game_id"], p["as_of"], b["market"], b["pick"],
                      odds, stake, o, profit, sh, sa,
-                     utc_iso(datetime.now(UTC))))
+                     utc_iso(datetime.now(UTC)), mode))
                 graded += 1
             except (KeyError, ValueError):
                 continue
@@ -175,19 +182,66 @@ def summary_ascii(store=None) -> str:
             f"ROI {t['roi'] * 100:+.1f}%")
 
 
-def import_jsonl(jsonl_path: str) -> int:
-    """把历史 results.jsonl 的机器档导入 analysis 库（补账一次性操作）。"""
-    n = 0
-    with open(jsonl_path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            r = json.loads(line)
-            record_prediction(r["game_id"], r["as_of"],
-                              json.dumps(r, ensure_ascii=False))
-            n += 1
-    return n
+def weekly_report_text() -> str:
+    """深度切片周报（markdown）：总量 / 按周 / 按市场 / 按修正模式。
+    样本 <30 注时顶部标注"仅供参考"，防止小样本过度解读。"""
+    con = analysis_db()
+    t = _totals(con)
+    lines: list[str] = []
+    lines.append(f"# 预测账本周报（生成 {utc_iso(datetime.now(UTC))[:10]}）")
+    lines.append(f"\n总量：{t['w']}胜 {t['l']}负 {t['p']}走，共 {t['n']} 注；"
+                 f"盈亏 {t['units']:+.2f} / 风险 {t['risked']:.2f} / ROI {t['roi'] * 100:+.1f}%")
+
+    def table(title: str, rows: list) -> None:
+        lines.append(f"\n### {title}")
+        if not rows:
+            lines.append("（暂无数据）")
+            return
+        lines.append("| 分组 | 注数 | 盈亏(units) | ROI |")
+        lines.append("|---|---|---|---|")
+        for r in rows:
+            roi = (r["units"] / r["risked"]) if r["risked"] else 0.0
+            label = r["label"] if r["label"] else "(空)"
+            lines.append(f"| {label} | {r['n']} | {r['units']:+.2f} | {roi * 100:+.1f}% |")
+
+    weeks = [{"label": f"{r['wk']} 周", "n": r["n"], "units": r["units"], "risked": r["risked"]}
+             for r in con.execute(
+                 """SELECT strftime('%Y-%W', graded_at) wk, COUNT(*) n,
+                        ROUND(SUM(profit),2) units, ROUND(SUM(stake),2) risked
+                    FROM bet_ledger GROUP BY wk ORDER BY wk""")]
+    table("按结算周", weeks)
+
+    def _mk_vol(query_sql: str):
+        return [dict({"label": r["k"], "n": r["n"], "units": r["units"], "risked": r["risked"]})
+                for r in con.execute(query_sql)]
+
+    table("按市场", _mk_vol(
+        """SELECT market k, COUNT(*) n, ROUND(SUM(profit),2) units, ROUND(SUM(stake),2) risked
+           FROM bet_ledger GROUP BY market"""))
+    table("LLM 修正 vs 零修正（alpha 归因）", _mk_vol(
+        """SELECT COALESCE(mode,'?') k, COUNT(*) n, ROUND(SUM(profit),2) units,
+               ROUND(SUM(stake),2) risked FROM bet_ledger GROUP BY k"""))
+
+    if t["n"] < 30:
+        lines.append("\n> ⚠️ 样本 <30 注：以下结论仅供校准流水线，不作策略解读。")
+    con.close()
+    return "\n".join(lines)
+
+
+def export_csv(path: str = "ledger.csv") -> str:
+    import csv
+    con = analysis_db()
+    rows = con.execute("SELECT * FROM bet_ledger ORDER BY as_of, market, pick").fetchall()
+    cols = list(rows[0].keys()) if rows else \
+        ["game_id", "as_of", "market", "pick", "odds", "stake", "outcome", "profit",
+         "score_home", "score_away", "graded_at", "mode"]
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([r[k] for k in cols])
+    con.close()
+    return os.path.abspath(path)
 
 
 def main() -> None:
@@ -197,9 +251,10 @@ def main() -> None:
     ap.add_argument("--summary", action="store_true", help="打印中文战绩并对账一次")
     ap.add_argument("--summary-ascii", action="store_true", help="ASCII 单行战绩（供弹窗）")
     ap.add_argument("--import-jsonl", help="从 results.jsonl 导入历史机器档")
+    ap.add_argument("--weekly", action="store_true", help="生成深度切片周报（md）")
+    ap.add_argument("--csv", action="store_true", help="导出账本 CSV（Excel 可开）")
     args = ap.parse_args()
 
-    from nba_data.store import Store
     store = Store(os.getenv("NBA_DATA_DB", "nba.sqlite"), readonly=True)
     if args.import_jsonl:
         print(f"imported {import_jsonl(args.import_jsonl)} prediction record(s)")
@@ -209,6 +264,14 @@ def main() -> None:
         print(summary_text())
     if args.summary_ascii:
         print(summary_ascii())
+    if args.weekly:
+        os.makedirs("reports", exist_ok=True)
+        p = os.path.join("reports", f"weekly_{utc_iso(datetime.now(UTC))[:10]}.md")
+        with open(p, "w", encoding="utf-8-sig") as f:
+            f.write(weekly_report_text())
+        print(f"weekly report -> {p}")
+    if args.csv:
+        print(f"ledger csv -> {export_csv()}")
     store.close()
 
 

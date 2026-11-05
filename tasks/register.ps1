@@ -47,5 +47,17 @@ Register-ScheduledTask -TaskName daily_kickoff `
 schtasks /query /tn nba_collect /fo LIST
 schtasks /query /tn nba_analyze /fo LIST
 schtasks /query /tn daily_kickoff /fo LIST
+
+# ---- weekly_review: every Monday 17:00, slice report + popup ----
+schtasks /create /tn weekly_review /tr "C:\nba_forecast\run_weekly.bat" `
+    /sc weekly /d MON /st 17:00 /f | Out-Null
+$task4 = Get-ScheduledTask -TaskName weekly_review
+$settings4 = $task4.Settings
+$settings4.StartWhenAvailable = $true
+$settings4.DisallowStartIfOnBatteries = $false
+$settings4.StopIfGoingOnBatteries = $false
+Set-ScheduledTask -TaskName weekly_review -Settings $settings4 | Out-Null
+
+schtasks /query /tn weekly_review /fo LIST
 schtasks /run /tn nba_collect
-Write-Output "Registered: nba_collect / nba_analyze / daily_kickoff."
+Write-Output "Registered: nba_collect / nba_analyze / daily_kickoff / weekly_review."

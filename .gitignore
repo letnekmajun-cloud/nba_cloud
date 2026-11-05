@@ -16,4 +16,5 @@ results.jsonl
 analysis.sqlite
 analysis.sqlite-wal
 analysis.sqlite-shm
+ledger.csv
 reports/
