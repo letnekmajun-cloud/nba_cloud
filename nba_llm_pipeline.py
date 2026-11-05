@@ -245,7 +245,9 @@ class OpenCodeLLM:
     OpenCode Go 订阅要求：自定义 User-Agent + 稳定会话头 x-opencode-session，
     规范端点 https://opencode.ai/inference/go/openai/v1（见 opencode.ai 文档 console/go）。"""
 
-    def __init__(self, base_url: str = BASE_URL, api_key: str = API_KEY, retries: int = 4):
+    def __init__(self, base_url: str = BASE_URL, api_key: str = API_KEY, retries: int = 6):
+        """retries 默认 6：上游（如 gemini/glm）偶发超时/瞬时 429 时多给几次机会，
+        单次最长退避 12s（整链最坏 ~6×90s+退避）。"""
         from openai import OpenAI
         if not api_key:
             raise RuntimeError("缺少 OPENCODE_API_KEY")
@@ -275,7 +277,7 @@ class OpenCodeLLM:
                 status = getattr(e, "status_code", None)
                 if status in (400, 401, 403, 404) or i == self.retries - 1:
                     raise
-                time.sleep(2 ** i)
+                time.sleep(min(2 ** i, 12))
         return ""
 
     def list_models(self) -> list[str]:
