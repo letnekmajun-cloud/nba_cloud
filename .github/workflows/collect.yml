@@ -39,16 +39,20 @@ jobs:
         run: |
           git config user.name "nba-collect-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin data 2>/dev/null || true
-          if git rev-parse --verify origin/data >/dev/null 2>&1; then
-            git checkout -B data origin/data
+          # 显式 refspec：确保 origin/data 跟踪引用被创建（裸 "git fetch origin data" 不会）
+          git fetch origin '+refs/heads/data:refs/remotes/origin/data' --no-tags 2>/dev/null || true
+          if git rev-parse -q --verify refs/remotes/origin/data >/dev/null 2>&1; then
+            git checkout -q -B data refs/remotes/origin/data
           else
-            git checkout --orphan data
+            git checkout -q --orphan data
           fi
-          git add nba.sqlite
+          # data 分支只携带 nba.sqlite：清空索引后强制重加（绕过 .gitignore）
+          git rm -rq --cached . 2>/dev/null || true
+          git add -f nba.sqlite
           if git diff --cached --quiet; then
             echo "DB unchanged, nothing to commit"
           else
-            git commit -m "data sync $(date -u +%FT%TZ)"
-            git push origin data
+            git commit -q -m "data sync $(date -u +%FT%TZ)"
+            git push -q origin data
+            echo "pushed data branch"
           fi
