@@ -26,8 +26,13 @@ from nba_data.dotenv import load_dotenv
 load_dotenv()
 
 from nba_data import espn, injpdf
+from nba_data import alerts
 from nba_data.store import Store
 from nba_data.util import et_now, parse_iso, utc_iso
+
+# 本轮各源真实失败计数（网络错误/解析异常才算；"未发布/无数据"不算）
+STATS: dict[str, int] = {"games": 0, "summaries": 0, "injuries": 0, "news": 0}
+LAST_ERR: dict[str, str] = {}
 
 
 def _now() -> datetime:
@@ -44,6 +49,8 @@ def cmd_games(store: Store, lookback: int = 1, lookahead: int = 2) -> None:
         try:
             evs = espn.fetch_scoreboard(d.strftime("%Y%m%d"))
         except Exception as e:
+            STATS["games"] += 1
+            LAST_ERR["games"] = f"{type(e).__name__}: {e}"
             print(f"games: {d} fetch fail: {type(e).__name__} {e}")
             continue
         for g in espn.parse_games(evs):
@@ -98,6 +105,8 @@ def cmd_summaries(store: Store, hours: int = 36) -> None:
         try:
             s = espn.fetch_summary(g["game_id"])
         except Exception as e:
+            STATS["summaries"] += 1
+            LAST_ERR["summaries"] = f"{type(e).__name__}: {e}"
             print(f"  [{g['game_id']}] fetch fail: {type(e).__name__} {e}")
             continue
         mk = espn.parse_market(s)
@@ -131,6 +140,8 @@ def cmd_injuries(store: Store) -> None:
                 if et_dt <= et - timedelta(minutes=30):
                     store.set_meta(cache_key, "miss")
                 continue
+            STATS["injuries"] += 1
+            LAST_ERR["injuries"] = f"{type(e).__name__}: {e}"
             print(f"  {day} {stamp}: {type(e).__name__} {e}")
             continue
         try:
@@ -157,6 +168,8 @@ def cmd_news(store: Store, hours: int = 48) -> None:
         try:
             arts = espn.fetch_team_news(espn_id, limit=50)
         except Exception as e:
+            STATS["news"] += 1
+            LAST_ERR["news"] = f"{type(e).__name__}: {e}"
             print(f"  {tc}: {type(e).__name__} {e}")
             continue
         items = espn.parse_news(arts, team=tc)
@@ -188,6 +201,12 @@ def cmd_status(store: Store) -> None:
     print(f"game_details:   {count('SELECT COUNT(*) n FROM game_details')}")
     n_wayback = count("SELECT COUNT(*) n FROM meta WHERE key LIKE 'injmiss%'")
     print(f"injmiss cache:  {n_wayback}")
+    act = alerts.active(store)
+    if act:
+        for src, streak, ts in act:
+            print(f"ALERT {src}: streak={streak} since={ts}")
+    else:
+        print("alerts: none")
 
 
 def main() -> None:
@@ -217,6 +236,13 @@ def main() -> None:
             cmd_news(store)
         # 心跳：任何一次成功采集后记录（status 自检看这里）
         store.set_meta("last_collect", utc_iso(datetime.now(timezone.utc)))
+        # 连击告警记账：每个源按本轮失败数评估（一轮零失败会清零重启计数）
+        for source in ("games", "summaries", "injuries", "news"):
+            alerts.record(store, source, STATS.get(source, 0),
+                          LAST_ERR.get(source, ""))
+        n_alerts = len(alerts.active(store))
+        if n_alerts:
+            print(f"ALERT: {n_alerts} source(s) in failure-streak state")
     finally:
         store.close()
 

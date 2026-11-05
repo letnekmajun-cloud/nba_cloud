@@ -175,7 +175,10 @@ sync_cloud.bat                  :: 手动兜底（若弹窗提示云端同步失
 python collector.py status      :: 手动兜底自检
 ```
 晚上 20:00 后：读 `reports\analysis_*.md`；对照开奖记录 bet 成色。
-异常排查：`logs\collect.log` / `logs\analyze.log` / Actions 页。
+异常排查：`logs\collect.log`（弹窗会自动来）/ Actions 页。
+连击告警：同一源连续 ~5 轮失败（≈2.5 小时）会屏幕弹窗提醒"ESPN 接口可能改版"，
+并把最后报错带上——此时把弹窗里的错误行发给开发助手即可；恢复后自动清零，
+下次再坏会重新告警。`collector.py status` 会显示当前告警状态。
 
 ## 已知限制与下一步
 
