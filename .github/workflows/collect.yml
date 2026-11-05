@@ -2,9 +2,13 @@ name: nba-collect
 
 on:
   schedule:
-    - cron: "0 * * * *"        # every hour UTC (private repo free tier ~2000 min/mo;
-                               # 1-2 min per run keeps us safely under the cap)
-  workflow_dispatch:           # manual trigger (backfill)
+    # 云端职责：只补本地关机窗口（北京 08:00-17:00 = ET 19:00-次日 ~04:00）
+    # UTC 执行；EST（11月-次年3月）下 ET19:00 = UTC 00:00。
+    # "0,45 0-5" = 每天 12 次触发（每小时 :00 与 :45），覆盖 ET 19:00-次日 01:00，
+    # 12 × ~2.5 分钟 ≈ 900 分钟/月，低于 2000 分钟免费额度（私有仓库）有余量。
+    # 注意：3 月切夏令时后窗口漂移 ±1 小时，把小时位 0-5 改成 23-4 或 1-6 即可。
+    - cron: "0,45 0-5 * * *"
+  workflow_dispatch:           # manual trigger (backfill / 改动验证)
 
 concurrency:
   group: nba-collect
