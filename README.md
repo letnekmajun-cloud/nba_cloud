@@ -130,6 +130,30 @@ schtasks /create /tn nba_collect /tr "python C:\nba_forecast\collector.py all" /
 - `game_details` —— 裁判 + ESPN 伤病兜底
 - `meta` —— 探测缓存（如已确认不存在的 PDF 时刻不再重复探测）
 
+## 云端备份采集（GitHub Actions，免费）
+
+本地睡眠/关机不再丢数据：库里有 `nba.sqlite`，Actions 每 30 分钟自动采集并提交。
+
+一次性开通（约 5 分钟）：
+1. 注册/登录 github.com，新建**公开仓库**（如 `nba-forecast`），不要用初始化向导
+2. 本机 push（Git for Windows 凭据管理器会引导登录）：
+   ```bat
+   git remote add origin https://github.com/<你的用户名>/nba-forecast.git
+   git push -u origin main
+   ```
+3. Push 后在仓库 Actions 页启用 workflow（公开仓库默认启用）
+4. 仓库里没有 `.env`（已 gitignore）；云端不需要任何 API key——ESPN/NBA 源全免费。
+   注意：**公开仓库里 nba.sqlite（含盘口/伤病数据）和代码策略公开可见**
+
+日常可用性（本机）：
+```bat
+sync_cloud.bat            % 把云端最新数据合入本地库（幂等，INSERT OR IGNORE）
+python collector.py status
+```
+
+已知风险：Actions 的 cron 可能延迟几分钟；仓库历史每月增长（快照提交），
+数月后可清理或加 LFS；NBA 官方源在 Actions 美国 IP 下反而全部解锁。
+
 ## 已知限制与下一步
 
 1. **单一盘口（DraftKings via ESPN）**：无多书中位数/尖锐线对照。可加
