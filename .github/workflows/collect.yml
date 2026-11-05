@@ -31,14 +31,20 @@ jobs:
           python collector.py summaries
           python collector.py injuries
           python collector.py news
-      - name: Commit updated DB
+      - name: Commit updated DB (data branch, keep main code-only)
         run: |
           git config user.name "nba-collect-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin data 2>/dev/null || true
+          if git rev-parse --verify origin/data >/dev/null 2>&1; then
+            git checkout -B data origin/data
+          else
+            git checkout --orphan data
+          fi
           git add nba.sqlite
           if git diff --cached --quiet; then
             echo "DB unchanged, nothing to commit"
           else
             git commit -m "data sync $(date -u +%FT%TZ)"
-            git push
+            git push origin data
           fi

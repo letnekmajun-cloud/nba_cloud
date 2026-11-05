@@ -4,6 +4,7 @@
 # logs / audit (big + local only)
 logs/
 llm_calls.sqlite
+nba.sqlite
 
 # temp
 __pycache__/
