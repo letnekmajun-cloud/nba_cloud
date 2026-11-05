@@ -270,9 +270,14 @@ class OpenCodeLLM:
             raise RuntimeError("未设置模型 ID（OPENCODE_MODEL_A / OPENCODE_MODEL_B）")
         for i in range(self.retries):
             try:
+                print(f"[llm] {model} 第 {i + 1}/{self.retries} 次尝试…", flush=True)
+                t0 = time.perf_counter()
                 r = self.client.chat.completions.create(
                     model=model, messages=messages, temperature=temperature)
-                return r.choices[0].message.content or ""
+                out = r.choices[0].message.content or ""
+                print(f"[llm] 完成，耗时 {time.perf_counter() - t0:.0f}s，"
+                      f"{len(out)} 字符", flush=True)
+                return out
             except Exception as e:  # 网络错误、5xx、限流 → 指数退避；4xx 配置类错误直接抛出
                 status = getattr(e, "status_code", None)
                 if status in (400, 401, 403, 404) or i == self.retries - 1:

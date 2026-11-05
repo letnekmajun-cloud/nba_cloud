@@ -32,6 +32,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import nba_llm_pipeline as pipe
+import ctypes
 from nba_data.baseline import MarketBaseline
 from nba_data.provider import MarketDataMissing, StoreProvider
 from nba_data.ratings import NotEnoughData, PowerRatingsBaseline
@@ -101,6 +102,36 @@ def pick_baseline(store: Store, which: str, now: datetime, model_weight: float |
 
 
 def main() -> None:
+    # ---- 单实例互斥：定时任务与手动实例并发会竞态写同一批报告/结果文件 ----
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_live.lock")
+    if os.path.isfile(lock_path):
+        try:
+            pid = int(open(lock_path).read().strip())
+        except (ValueError, OSError):
+            pid = 0
+        alive = False
+        if pid > 0:
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)      # PROCESS_QUERY_LIMITED_INFORMATION
+            if h:
+                k32.CloseHandle(h)
+                alive = True
+        if alive:
+            print(f"another run_live instance is running (pid {pid}). exit.")
+            return
+    with open(lock_path, "w") as f:
+        f.write(str(os.getpid()))
+
+    try:
+        _run(args_acc())
+    finally:
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+
+
+def args_acc():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
@@ -117,8 +148,10 @@ def main() -> None:
     ap.add_argument("--out", default="results.jsonl")
     ap.add_argument("--json", action="store_true",
                     help="同时打印机器 JSON（默认只输出人类可读报告，机器档照常写 results.jsonl）")
-    args = ap.parse_args()
+    return ap.parse_args()
 
+
+def _run(args: argparse.Namespace) -> None:
     store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
     now = datetime.now(timezone.utc)
     provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
