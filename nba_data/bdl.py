@@ -62,8 +62,8 @@ def fetch_final_scores(store: Store, et_date: str) -> int:
         cursor = (d.get("meta") or {}).get("next_cursor")
         if not cursor:
             break
-        time.sleep(0.35)
-    time.sleep(0.35)
+        time.sleep(12.5)          # 免费档限 ~5 次/分钟；保持恒定低于限速
+    time.sleep(12.5)
     return n_processed
 
 
