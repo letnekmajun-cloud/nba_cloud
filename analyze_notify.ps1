@@ -6,8 +6,8 @@ Set-Location C:\nba_forecast
 if (-not (Test-Path logs)) { New-Item -ItemType Directory -Path logs | Out-Null }
 Add-Type -AssemblyName PresentationFramework
 
-# ---- 1. 跑分析（日志照旧进 analyze.log）----
-& cmd /c '"C:\Users\cn1st\AppData\Local\Programs\Python\Python314\python.exe" run_live.py --hours 36 >> logs\analyze.log 2>&1'
+# ---- 1. 跑分析（stdout 汇流进包装层已打开的 analyze.log，切勿再开重定向）----
+& cmd /c '"C:\Users\cn1st\AppData\Local\Programs\Python\Python314\python.exe" run_live.py --hours 36'
 
 # ---- 2. 汇总今日报告 ----
 $today = Get-Date -Format "yyyy-MM-dd"
