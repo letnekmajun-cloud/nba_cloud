@@ -10,6 +10,9 @@ concurrency:
   group: nba-collect
   cancel-in-progress: false
 
+permissions:
+  contents: write          # GITHUB_TOKEN needs write to commit nba.sqlite
+
 jobs:
   collect:
     runs-on: ubuntu-latest
