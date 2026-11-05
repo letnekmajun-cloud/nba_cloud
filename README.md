@@ -1,0 +1,147 @@
+# NBA 赛前预测流水线 —— 数据层（nba_data）
+
+为 `nba_llm_pipeline.py` 实现 `DataProvider` 的完整数据采集层。
+**全部免费源、零 API key、已在本机逐项实测可用（2026-11-05）。**
+
+## 架构
+
+```
+源适配器（nba_data/espn.py, nba_data/injpdf.py）
+  ├─ 赛程   ESPN scoreboard（按 ET 日期，昨天/今天/明天）     ──► games
+  ├─ 盘口   ESPN summary → pickcenter（DraftKings，含开盘价） ──► market_quotes (append-only)
+  ├─ 裁判   ESPN summary → gameInfo.officials                 ──► game_details  (append-only)
+  ├─ 伤病   NBA 官方报告 PDF（T1 权威源）                      ──► injury_reports(append-only)
+  └─ 新闻   ESPN news API（按队过滤，T2）                      ──► news_items    (去重+tier)
+                     │  全部带 fetched_at(UTC) + 原始数据
+                     ▼
+           SQLite 点时库 nba.sqlite（append-only 快照）
+                     │  按 as_of 过滤（"≤ as_of 的最新一条"）
+                     ▼
+      StoreProvider(DataProvider)   ← 实盘传 now，回测传历史时间，同一份代码
+```
+
+关键性质：
+
+- **项目分两部分，库是唯一合同**：`collector.py`（日常采集，全天候，
+  append-only 写库）与 `run_live.py`（赛前分析，只读）完全解耦——
+  采集不懂分析，分析不碰采集；分析侧用 `Store(..., readonly=True)` 物理只读，
+  误写会直接报错而不是污染快照。哪天要把采集搬去云服务器/另一台机器，
+  只需挪走 collector.py + nba_data 的采集模块 + nba.sqlite。
+- **回测无泄漏**：快照表只追加不修改；`StoreProvider` 的所有查询都带 `as_of`，
+  回测时传历史时刻即可重放当时所见（数据要从现在开始积累）。
+- **盘口历史自建**：`move_log` / 开盘线靠反复运行 `collector.py summaries` 积累
+  （ESPN 每次快照自带 open/close，即使只抓一次也有开盘价可对照）。
+- **tier 在采集时打标**：ESPN 新闻固定 T2（全国性媒体）；官方伤病报告单独走
+  `injury_report()` 通道（Prompt A 的 `<injury_report>` 输入）。
+
+## 已验证的数据源细节
+
+| 数据 | 端点 | 备注 |
+|---|---|---|
+| 赛程 | `site.api.espn.com/.../nba/scoreboard?dates=YYYYMMDD` | ET 日期；含 venue/状态 |
+| 盘口 | `.../nba/summary?event=<id>` → `pickcenter[0]` | DraftKings；`spread` 已是主队视角（主让4.5=-4.5，已实测）；含 `moneyline`/`total`/`pointSpread` 的 open+close |
+| 伤病 | `ak-static.cms.nba.com/referee/injury/Injury-Report_<YYYY-MM-DD>_<hh_mmPP>.pdf` | 2025-12-22 起 15 分钟粒度；未发布返回 403（用作存在性探测）；约 17:30 ET 后有当日主报告 |
+| 新闻 | `.../nba/news?limit=50&team=<espn_id>` | ESPN = T2 |
+| 裁判 | summary → `gameInfo.officials` | 一般比赛日当天才有 |
+
+PDF 表格版式（已逆向）：记录间距 36pt；**Reason 双行文本分布在球员行上/下 7pt**；
+列 x 边界 `COL_EDGES` 在 `injpdf.py`（NBA 改版 PDF 时需重新标定）。
+
+## 快速开始
+
+```bash
+pip install pdfplumber pydantic        # openai 仅真实 LLM 模式需要
+python collector.py all                # 采集：赛程/盘口/伤病/新闻
+python run_live.py --hours 18 --fake-llm   # 端到端验证（不调 LLM API）
+```
+
+配置一律写在项目根目录的 **`.env`**（零依赖加载器 `nba_data/dotenv.py`，
+必须放在 import 之前生效——本项目两入口已处理好；语法支持
+`KEY=value`、带引号带 `#` 的值、`export` 前缀、`#` 注释）：
+
+```ini
+OPENCODE_API_KEY=
+# OpenCode Go 订阅的规范端点（zen/v1 会报缺会话头）
+OPENCODE_BASE_URL=https://opencode.ai/inference/go/openai/v1
+OPENCODE_MODEL_A=          # 阶段 A 抽取，可用便宜模型
+OPENCODE_MODEL_B=          # 阶段 B 判断，建议强模型（用 --list-models 查 Go 可用列表）
+NBA_DATA_DB=nba.sqlite
+NBA_DB=llm_calls.sqlite
+```
+
+Go 订阅要求客户端带 `x-opencode-session` 会话头与自定义 User-Agent，
+`OpenCodeLLM` 已自动处理（`OPENCODE_SESSION_ID` 可选固定会话）。
+
+真实环境变量可覆盖 `.env` 同名键（方便临时调试不改文件）。
+选好模型填入后，无需 `set` 环境变量即可直接真实运行：
+
+```bash
+python nba_llm_pipeline.py --list-models
+python run_live.py --hours 18
+```
+
+指定单场：`python run_live.py --game-id 401909936`。
+结果逐场打印并追加到 `results.jsonl`（UTF-8）。
+
+## 独立基线（真实观点源）
+
+要产生能和盘口对抗的"真观点"，基线不能抄盘口。`python collector.py results
+--results-days 45` 回填完赛比分（首次建仓，日常增量用默认 3 天）后，
+`PowerRatingsBaseline`（`nba_data/ratings.py`）只用历史比赛结果计算：
+
+- 每队攻/防评分（场均得/失分向联盟均值收缩，场次越少收缩越强）
+- 主场优势 hca、残差 sd（从结果拟合）
+- 预期比分 → 独立的胜率/让分/总分 —— 与市场分歧才是 edge 的来源
+
+run_live.py 默认启用它（数据不足自动降级 market 占位基线），
+`--model-weight`（默认 0.7）控制融合时模型话语权，**是占位值，回测后拟合**。
+
+诚实声明：v1 评级模型是最简形式——等权、无对位调整、无伤病修正（伤病影响
+交给 Prompt B 的 LLM 因子）、hca/sd 为取样内拟合；正式回测要改 walk-forward。
+
+## 定时采集（Windows 任务计划程序）
+
+```bat
+:: 每 30 分钟采集一次（盘口历史从第一天开始积累）
+schtasks /create /tn nba_collect /tr "python C:\nba_forecast\collector.py all" /sc minute /mo 30
+```
+
+对应流水线 SNAPSHOTS（开赛前 24h/3h/90m/30m 各跑一次 run_live.py，或手动）。
+注意：ESPN 接口免费无配额，`summaries` 每次只抓未来 36h 内 pre 状态的比赛。
+
+## 机器作息适配（2026-11-05）
+
+收集侧用 schtasks 任务 `nba_collect`：每 30 分钟运行 + 登录触发 +
+`StartWhenAvailable`（错过补跑）+ `WakeToRun`（可从睡眠唤醒运行）。
+**建议开机习惯用睡眠替代关机**——比赛时段锁屏睡眠，夜里 ET 盘口轨迹照常入库。
+
+已知映射（本地=UTC+8，ET≈本地-13）：晚间 20:00 分析 ≈ ET 07:00，恰是"24h 快照"
+位置——昨天的官方伤病报告含今晚全部申报、比分/开盘线齐备；而赛前 3h/90m/30m
+快照（ET 16:30-19:00 ≈ 本地 05:30-07:00）在关机/离线窗口，自动分析形态将固定为
+"独立评级观点 vs 开盘市场"，临收盘修正不可见。若要补齐，需云端常驻采集。
+
+## 数据库表
+
+- `games` / `teams` —— 参考数据（upsert）
+- `injury_reports` —— (report_ts, game_date, team, player) 主键；`game_date` 是行内
+  Game Date（报告会包含次日比赛的申报行），Provider 按比赛 ET 日期过滤
+- `market_quotes` —— (game_id, book, fetched_at) 主键；赔率为十进制
+- `news_items` —— link 哈希去重
+- `game_details` —— 裁判 + ESPN 伤病兜底
+- `meta` —— 探测缓存（如已确认不存在的 PDF 时刻不再重复探测）
+
+## 已知限制与下一步
+
+1. **单一盘口（DraftKings via ESPN）**：无多书中位数/尖锐线对照。可加
+   The Odds API（付费）作第二来源，接口留好了：新增一个写 `market_quotes` 的适配器即可。
+2. **新闻只有 ESPN（T2）**：没有跟队记者（T3）的实时消息，X/Bluesky 受网络与
+   API 限制暂不可用。ESPN 的比赛预览（含战绩/排名）质量尚可。
+3. **基线模型**：默认 `PowerRatingsBaseline`（独立观点源）。赛季初每队样本只有
+   6-9 场，评级噪声大；`MarketBaseline`（基线=盘口）仅作数据
+   不足时的降级占位——它永远不会和市场有分歧。
+4. **所有占位参数必须回测拟合**（先验表/收缩系数/融合权重/model-weight/Kelly 等）——
+   这正是点时库从现在开始积累的价值。回测要做成 walk-forward（每个历史时刻
+   只用当时已知数据），`StoreProvider` 的 as_of 语义已为此准备好。
+5. ESPN 隐藏接口无官方保障，改版时需更新 `espn.py` 的解析函数。
+6. 部分模型有平台限制：如 `gpt-6-luna` 对部分地区 403、`kimi-k3.1-pro` 拒绝
+   temperature=0（需要在 LLM.chat 里按模型调温度）；上游偶发 429，重跑即可。

@@ -1,0 +1,53 @@
+"""极简 .env 加载器（零依赖，支持 python-dotenv 常见写法）。
+
+用法：必须在导入 nba_llm_pipeline / nba_data 之前调用 load_dotenv()，
+     因为这些模块在 import 时就读取环境变量（模块级 os.getenv）。
+
+支持的写法：
+  KEY=value
+  KEY="value with # or spaces"
+  export KEY=value          # export 前缀
+  # 注释 / 空行
+绑定优先级：环境变量中已存在的键默认优先于 .env（override=False），
+即「真实环境变量可以覆盖 .env」，便于临时调试不改动文件。
+"""
+from __future__ import annotations
+
+import os
+
+_CANDIDATES = None
+
+
+def default_path() -> str:
+    """依次找：当前工作目录/.env -> 项目根目录/.env（本项目目录/..）。"""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(here, ".env")
+
+
+def load_dotenv(path: str | None = None, override: bool = False) -> str | None:
+    """加载 .env 到 os.environ。成功返回实际路径，找不到返回 None（静默，不报错）。"""
+    if path is None:
+        path = os.path.join(os.getcwd(), ".env")
+        if not os.path.isfile(path):
+            path = default_path()
+    if not path or not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8-sig") as f:   # utf-8-sig 容忍记事本 BOM
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.lower().startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            elif " #" in value:                         # 未加引号时的行内注释
+                value = value.split(" #", 1)[0].strip()
+            if key and (override or key not in os.environ):
+                os.environ[key] = value
+    return path

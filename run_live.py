@@ -1,0 +1,165 @@
+"""端到端入口：用真实数据跑 nba_llm_pipeline.run_snapshot。
+
+用法（先跑过 python collector.py all）：
+  python run_live.py --hours 18 --fake-llm    # 不调 LLM API（FakeLLM），验证数据链路
+  python run_live.py --hours 18               # 真实 LLM（需环境变量，见下）
+  python run_live.py --game-id 401909922      # 指定一场
+
+真实 LLM 的配置写在项目根目录 .env（零依赖加载，见 nba_data/dotenv.py）：
+  OPENCODE_API_KEY / OPENCODE_BASE_URL（默认 https://opencode.ai/zen/v1）
+  OPENCODE_MODEL_A（抽取）/ OPENCODE_MODEL_B（判断）
+  真实环境变量可覆盖 .env 中的同名键。
+  用 `python nba_llm_pipeline.py --list-models` 查可用模型。
+
+输出：逐场打印 JSON 并追加到 results.jsonl（UTF-8）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import datetime, timedelta, timezone
+
+# .env 必须在导入 nba_llm_pipeline 之前加载：该模块在 import 时读 OPENCODE_* 环境变量
+from nba_data.dotenv import load_dotenv
+
+load_dotenv()
+
+import nba_llm_pipeline as pipe
+from nba_data.baseline import MarketBaseline
+from nba_data.provider import MarketDataMissing, StoreProvider
+from nba_data.ratings import NotEnoughData, PowerRatingsBaseline
+from nba_data.store import Store
+from nba_data.util import in_et, parse_iso, utc_iso
+
+# 仅在 --fake-market 时注入的演示盘口（数据链路验证用，非真实行情）
+FAKE_MARKET = {"open_spread_line": -5.5, "spread_line": -4.5, "open_total": 226.5,
+               "total_line": 227.5, "home_odds": 1.62, "away_odds": 2.35}
+
+
+class FallbackMarketProvider:
+    """盘口缺失时注入演示盘口的包装（仅 --fake-market）。"""
+
+    def __init__(self, inner: StoreProvider, fake: bool):
+        self.inner = inner
+        self.fake = fake
+
+    def market(self, game, as_of):
+        try:
+            return self.inner.market(game, as_of)
+        except MarketDataMissing:
+            if self.fake:
+                print(f"  !! market missing for {game.game_id}: "
+                      f"DEMO market injected (--fake-market), NOT real odds")
+                return dict(FAKE_MARKET)
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def pick_llm(fake: bool):
+    real_ready = all([os.getenv("OPENCODE_API_KEY"), os.getenv("OPENCODE_MODEL_A"),
+                      os.getenv("OPENCODE_MODEL_B")])
+    if not fake and real_ready:
+        print(f"LLM: OpenCodeLLM (A={os.getenv('OPENCODE_MODEL_A')}, "
+              f"B={os.getenv('OPENCODE_MODEL_B')})")
+        return pipe.OpenCodeLLM()
+    print("LLM: FakeLLM (canned outputs -- plumbing test only, NOT real predictions)")
+    return pipe.FakeLLM()
+
+
+def pick_baseline(store: Store, which: str, now: datetime, model_weight: float | None):
+    """ratings = 独立力量评级基线（真实观点源）；market = 去水盘口占位（永远与市场共识）。"""
+    if which == "market":
+        print("baseline: MarketBaseline (market consensus -- never disagrees with the market)")
+        return MarketBaseline(store)
+    try:
+        b = PowerRatingsBaseline(store)
+        # 用当前时刻试拟合一次：数据不足立即降级为 market
+        f = b._fit(now)
+        print(f"baseline: PowerRatingsBaseline (independent of market!) "
+              f"[{f['n_rows']} games, {f['n_teams']} teams, hca={f['hca']}, "
+              f"sd_m={f['sd_m']}, sd_t={f['sd_t']}]")
+    except NotEnoughData as e:
+        print(f"baseline: PowerRatingsBaseline unavailable ({e}) -> MarketBaseline fallback")
+        print("          run `python collector.py results --results-days 45` to backfill scores")
+        return MarketBaseline(store)
+    if model_weight is not None:
+        pipe.W.update({"p": model_weight, "spread": model_weight, "total": model_weight})
+        print(f"fusion weight: model {model_weight} / market {round(1 - model_weight, 2)} "
+              f"(placeholder -- fit by backtest)")
+    return b
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
+    ap.add_argument("--hours", type=float, default=24,
+                    help="处理未来 N 小时内开赛的 pre 状态比赛")
+    ap.add_argument("--game-id", help="只处理指定 ESPN event id")
+    ap.add_argument("--baseline", choices=["ratings", "market"], default="ratings",
+                    help="ratings=独立评级基线（真实观点）；market=去水盘口占位")
+    ap.add_argument("--model-weight", type=float, default=0.7,
+                    help="融合时模型权重（0-1；ratings 基线的独立观点占主导。占位值，回测后拟合）")
+    ap.add_argument("--fake-llm", action="store_true", help="强制用 FakeLLM")
+    ap.add_argument("--fake-market", action="store_true",
+                    help="盘口缺失时注入演示盘口（链路验证用）")
+    ap.add_argument("--out", default="results.jsonl")
+    args = ap.parse_args()
+
+    store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
+    now = datetime.now(timezone.utc)
+    provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
+    baseline = pick_baseline(store, args.baseline, now, args.model_weight)
+    llm = pick_llm(args.fake_llm)
+
+    if args.game_id:
+        r = store.game_by_id(args.game_id)
+        rows = [r] if r else []
+    else:
+        rows = store.games_in_window(utc_iso(now - timedelta(hours=1)),
+                                     utc_iso(now + timedelta(hours=args.hours)),
+                                     status="pre")
+    if not rows:
+        print("no upcoming pre-game in window. run `python collector.py games` first.")
+        return
+
+    print(f"{len(rows)} game(s) to process\n")
+    for r in rows:
+        game = pipe.Game(game_id=r["game_id"], home=r["home"], away=r["away"],
+                         tipoff=parse_iso(r["tipoff_utc"]))
+        # 数据可用性预检
+        try:
+            mk = provider.inner.market(game, now)
+            mk_tag = (f"market OK spread={mk['spread_line']} total={mk['total_line']} "
+                      f"({len(mk['move_log'])} quote(s))")
+        except MarketDataMissing:
+            mk_tag = "market MISSING"
+        inj_lines = provider.injury_report(game, now)
+        n_news = len(provider.news(game, now))
+        print(f"[{game.game_id}] {game.away}@{game.home} "
+              f"tipoff(ET)={in_et(game.tipoff):%m-%d %H:%M} | {mk_tag} | "
+              f"injury_lines={len(inj_lines.splitlines())} | news={n_news}")
+
+        try:
+            result = pipe.run_snapshot(llm, provider, baseline, game, now)
+        except MarketDataMissing:
+            print("  -> skipped: no market data (use --fake-market to test plumbing)\n")
+            continue
+        except NotEnoughData as e:
+            print(f"  -> skipped: ratings insufficient ({e})\n")
+            continue
+        except Exception as e:
+            print(f"  -> FAILED: {type(e).__name__} {e}\n")
+            continue
+        with open(args.out, "a", encoding="utf-8") as f:
+            f.write(json.dumps(result, ensure_ascii=False) + "\n")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        n_bets = len(result.get("bets", []))
+        print(f"  -> done, {n_bets} bet suggestion(s), appended to {args.out}\n")
+
+
+if __name__ == "__main__":
+    main()

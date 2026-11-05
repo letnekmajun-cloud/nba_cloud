@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""
+NBA 赛前预测流水线骨架（OpenCode Zen / OpenAI 兼容接口）
+
+流程（每个时间快照触发一次）：
+  ① 采集数据 → ② Prompt A 抽取事实 → ③ 校验/落库 → ④ 重跑量化基线
+  → ⑤ Prompt B 修正（多次采样）→ ⑥ 后处理（剔除 priced_in、截断、收缩、融合、校准）
+  → ⑦ 决策（与去水盘口比较，1/4 Kelly）
+
+符号约定（全文统一）：
+  spread / margin 一律指「主队预期净胜分」，正数 = 主队占优。
+  盘口让分 spread_line 是主队视角，主队让 5.5 分写作 -5.5，对应 margin = +5.5。
+  total = 两队总得分。
+
+用法：
+  pip install openai pydantic
+  配置写在同目录 .env（OPENCODE_API_KEY / OPENCODE_BASE_URL /
+  OPENCODE_MODEL_A / OPENCODE_MODEL_B；加载器见下方 _load_dotenv）
+  注意：OpenCode Go 订阅的规范端点是
+  https://opencode.ai/inference/go/openai/v1
+  （客户端会自动带 x-opencode-session 会话头与自定义 User-Agent）
+  python nba_llm_pipeline.py --list-models                 # 查看可用模型
+  python nba_llm_pipeline.py --dry-run                     # 不调用 API，用假数据跑通流程
+
+注意：本文件里的数值参数（上限、收缩系数、融合权重、阈值、先验表）全部是占位值，
+必须用你自己的历史数据回测后拟合，不要直接用于真实下注。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sqlite3
+import statistics
+import time
+import urllib.request
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Literal, Optional, Protocol
+
+from pydantic import BaseModel, Field
+
+
+def _load_dotenv() -> None:
+    """在读取下面这些配置之前加载 .env（项目根或当前工作目录）。
+    语法兼容 nba_data/dotenv.py；仅当环境变量未设置时才注入（override=False）。
+    注意：不能 import nba_data（它反过来 import 本模块），所以这里内联一份最小实现。"""
+    import pathlib
+    for cand in (pathlib.Path.cwd() / ".env",
+                 pathlib.Path(__file__).resolve().parent / ".env"):
+        if not cand.is_file():
+            continue
+        with open(cand, "r", encoding="utf-8-sig") as f:   # utf-8-sig 容忍 BOM
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.lower().startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                elif " #" in value:                       # 未加引号时的行内注释
+                    value = value.split(" #", 1)[0].strip()
+                if key and key not in os.environ:
+                    os.environ[key] = value
+        break
+
+
+_load_dotenv()
+
+# ============================== 配置 ==============================
+BASE_URL = os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/v1")
+API_KEY = os.getenv("OPENCODE_API_KEY", "")
+# 注意：必须选 chat/completions 兼容的模型（用 --list-models 查，并对照 OpenCode 文档）
+MODEL_A = os.getenv("OPENCODE_MODEL_A", "")  # 抽取任务，可用较便宜的模型
+MODEL_B = os.getenv("OPENCODE_MODEL_B", "")  # 判断任务，建议用更强的模型
+DB_PATH = os.getenv("NBA_DB", "llm_calls.sqlite")
+
+PROMPT_VERSION = {"A": "a_v1", "B": "b_v1"}
+TEMP_A, TEMP_B = 0.0, 0.3
+N_SAMPLES_B = 5
+MIN_SAMPLES_B = 3                      # 有效样本不足则不调整
+CAPS = {"win_prob": 0.05, "spread": 3.0, "total": 5.0}   # 修正量硬上限
+SHRINK_K = 0.5                         # LLM 修正的收缩系数（回测拟合）
+W = {"p": 0.3, "spread": 0.3, "total": 0.3}              # 模型相对市场的权重（回测拟合）
+PLATT_A, PLATT_B = 1.0, 0.0            # Platt 校准参数（回测拟合，默认恒等）
+EDGE_THRESHOLD = 0.03                  # 与去水盘口的最小概率差
+KELLY_FRACTION = 0.25
+DEFAULT_ODDS = 1.909                   # -110 的十进制赔率
+
+# 示意值！必须用你自己的「官方状态 → 实际出战」历史数据替换。
+PLACEHOLDER_PRIOR = {"Out": 0.0, "Doubtful": 0.1, "Questionable": 0.5,
+                     "Probable": 0.9, "Available": 1.0}
+# 按证据来源等级限制 play_prob 偏离先验的最大幅度（数值同样需要回测调整）
+MAX_MOVE_BY_TIER = {"T1": 1.0, "T2": 0.5, "T3": 0.35, "T4": 0.15}
+
+
+# ============================== Schema ==============================
+class PlayerFact(BaseModel):
+    name: str
+    team: str
+    status_official: Literal["Out", "Doubtful", "Questionable", "Probable", "Available", "Unknown"]
+    play_prob: float = Field(ge=0, le=1)
+    adjust_reason: Optional[str] = None
+    minutes_outlook: Literal["normal", "restricted", "increased", "unknown"]
+    expected_minutes_delta: Optional[float] = None
+    absence_reason: Literal["injury", "rest", "personal", "suspension", "trade",
+                            "illness", "none", "unknown"]
+    evidence: str
+    source_tier: Literal["T1", "T2", "T3", "T4"]
+    published_at: Optional[str] = None
+
+
+class LineupChange(BaseModel):
+    team: str
+    type: Literal["starter_change", "rotation_change", "small_ball", "pace_change", "other"]
+    detail: str
+    confidence: float = Field(ge=0, le=1)
+
+
+class MotivationFlag(BaseModel):
+    team: str
+    flag: Literal["clinched", "tank", "rest_stars", "must_win", "revenge", "none"]
+    evidence: str
+    confidence: float = Field(ge=0, le=1)
+
+
+class FactsA(BaseModel):
+    game_id: str
+    as_of: str
+    players: list[PlayerFact] = Field(default_factory=list)
+    lineup_changes: list[LineupChange] = Field(default_factory=list)
+    motivation_flags: list[MotivationFlag] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+    data_gaps: list[str] = Field(default_factory=list)
+
+
+class Factor(BaseModel):
+    description: str
+    affects: Literal["win_prob", "spread", "total"]
+    direction: Literal["home", "away", "over", "under"]
+    magnitude: float = Field(ge=0)      # 恒为非负；方向由 direction 决定
+    confidence: float = Field(ge=0, le=1)
+    priced_in: bool
+    evidence_ref: str
+
+
+class Adjustments(BaseModel):           # LLM 自报的汇总，仅用于诊断，代码以 factors 为准
+    home_win_prob_delta: float = 0.0
+    spread_delta: float = 0.0
+    total_delta: float = 0.0
+
+
+class ReviewB(BaseModel):
+    adjustments: Adjustments
+    factors: list[Factor] = Field(default_factory=list)
+    counter_argument: str
+    overall_confidence: float = Field(ge=0, le=1)
+    no_adjustment_reason: Optional[str] = None
+
+
+# ============================== Prompt ==============================
+SYSTEM_A = """你是 NBA 赛前信息抽取器。你只做信息抽取，不做比赛预测。
+
+规则：
+1. 只使用 <injury_report> 和 <news> 中提供的内容，不使用你记忆中的球员状态或战绩。
+2. 来源等级：T1=官方 injury report/球队官宣；T2=全国性一线记者；T3=本地跟队记者；T4=聚合媒体/社交媒体传言。
+3. 信息冲突时不要自行裁决，写入 conflicts。
+4. 无法确认的字段填 "Unknown" 或 null，禁止猜测。
+5. evidence 摘录原文，不超过 20 字。
+6. play_prob 的先验见 <prior>（按官方状态给出的历史出战概率）。只有新闻提供了额外证据（热身情况、教练明确表态等）才偏离先验，并在 adjust_reason 写明依据。
+7. 只输出一个符合 schema 的 JSON 对象，不要任何额外文字，不要 markdown 代码块。"""
+
+SYSTEM_B = """你是 NBA 赛前分析师，职责是审查量化模型的输出，判断是否需要小幅修正。
+
+原则：
+1. 量化基线和市场盘口是你的锚点。默认输出"不调整"（factors 为空，并在 no_adjustment_reason 写明原因）。
+2. 市场已消化的信息不要重复计入：若某条新闻发布后盘口已移动到位，则 priced_in=true。
+3. 出战概率和上场时间的直接影响已由量化基线计算，不要再计入。只考虑基线未覆盖、且市场可能尚未完全反映的因素：阵容重组导致的节奏变化、教练对出场时间的明确限制、对位风格、动机。
+4. 单位：win_prob 的 magnitude 用 0-1 小数（0.02 = 2 个百分点）；spread 和 total 的 magnitude 用"分"。magnitude 恒为非负数，方向由 direction 表示（win_prob/spread 用 home|away，total 用 over|under）。
+5. 同一因素只记入一个 affects；若同时影响胜率和让分，只记入 spread。
+6. 硬上限（代码会截断）：胜率 ±0.05；让分 ±3 分；总分 ±5 分。
+7. 禁止凭记忆引用任何统计数据，数值只能来自输入。
+8. 必须给出 counter_argument：说明什么情况下你的调整会是错的。
+9. 避免叙事偏差：不因球队名气、明星效应、上一场爆冷而调整。
+10. adjustments 是你对 factors 的汇总，仅供核对。
+11. 只输出一个符合 schema 的 JSON 对象，不要任何额外文字，不要 markdown 代码块。"""
+
+
+def _j(x) -> str:
+    return json.dumps(x, ensure_ascii=False, default=str)
+
+
+# ============================== 数据接口（需要你来实现）==============================
+@dataclass
+class Game:
+    game_id: str
+    home: str
+    away: str
+    tipoff: datetime
+
+
+@dataclass
+class Baseline:
+    home_win_prob: float
+    spread_mean: float      # 主队预期净胜分
+    spread_sd: float
+    total_mean: float
+    total_sd: float
+    top_drivers: list[str]
+
+
+class DataProvider(Protocol):
+    def injury_report(self, game: Game, as_of: datetime) -> str: ...
+    def news(self, game: Game, as_of: datetime) -> list[dict]: ...
+    # news 元素：{"published_at","source","tier","text"}
+    def market(self, game: Game, as_of: datetime) -> dict: ...
+    # market 必需键：spread_line(主队视角，如 -4.5), total_line, home_odds, away_odds(十进制赔率)
+    # 可选键：open_spread_line, open_total, spread_home_odds, spread_away_odds,
+    #         over_odds, under_odds, move_log
+    def context(self, game: Game, as_of: datetime) -> dict: ...
+    # 休息天数/背靠背/旅行/海拔/裁判组等，由代码计算好
+
+
+class BaselineModel(Protocol):
+    def predict(self, game: Game, facts: FactsA, as_of: datetime) -> Baseline: ...
+    # 在这里用 facts.players 的 play_prob 重算阵容强度，输出胜率、让分和总分分布
+
+
+# ============================== LLM 调用层 ==============================
+class LLM(Protocol):
+    def chat(self, model: str, messages: list[dict], temperature: float) -> str: ...
+
+
+class OpenCodeLLM:
+    """OpenAI 兼容客户端。
+    OpenCode Go 订阅要求：自定义 User-Agent + 稳定会话头 x-opencode-session，
+    规范端点 https://opencode.ai/inference/go/openai/v1（见 opencode.ai 文档 console/go）。"""
+
+    def __init__(self, base_url: str = BASE_URL, api_key: str = API_KEY, retries: int = 4):
+        from openai import OpenAI
+        if not api_key:
+            raise RuntimeError("缺少 OPENCODE_API_KEY")
+        # 会话 ID：优先环境变量；否则每次进程（≈一次流水线运行）生成一个稳定值
+        session_id = os.getenv("OPENCODE_SESSION_ID", "") or str(uuid.uuid4())
+        headers = {
+            "User-Agent": os.getenv("OPENCODE_USER_AGENT", "nba-llm-pipeline/1.0"),
+            "x-opencode-session": session_id,
+        }
+        self.client = OpenAI(base_url=base_url, api_key=api_key, timeout=90,
+                             max_retries=0, default_headers=headers)
+        self.retries = retries
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.headers = {"User-Agent": os.getenv("OPENCODE_USER_AGENT", "nba-llm-pipeline/1.0"),
+                        "x-opencode-session": session_id}
+
+    def chat(self, model: str, messages: list[dict], temperature: float) -> str:
+        if not model:
+            raise RuntimeError("未设置模型 ID（OPENCODE_MODEL_A / OPENCODE_MODEL_B）")
+        for i in range(self.retries):
+            try:
+                r = self.client.chat.completions.create(
+                    model=model, messages=messages, temperature=temperature)
+                return r.choices[0].message.content or ""
+            except Exception as e:  # 网络错误、5xx、限流 → 指数退避；4xx 配置类错误直接抛出
+                status = getattr(e, "status_code", None)
+                if status in (400, 401, 403, 404) or i == self.retries - 1:
+                    raise
+                time.sleep(2 ** i)
+        return ""
+
+    def list_models(self) -> list[str]:
+        """Go 的模型列表端点与 chat 端点根不同：
+        chat = .../go/openai/v1/chat/completions，models = .../go/v1/models（官方文档）。"""
+        raw = self.base_url.replace("/openai/v1", "/v1") if "/openai/v1" in self.base_url \
+            else self.base_url
+        url = raw.rstrip("/") + "/models"
+        headers = {"Authorization": f"Bearer {self.api_key}", **self.headers}
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return [m["id"] for m in data.get("data", [])]
+
+
+def extract_json(raw: str) -> dict:
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)   # 部分推理模型会带思考标签
+    raw = re.sub(r"```(?:json)?", "", raw)
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("输出中没有 JSON 对象")
+    return json.loads(raw[start:end + 1])
+
+
+def log_call(stage: str, game_id: str, as_of: datetime, model: str,
+             user: str, output: str, ok: bool) -> None:
+    con = sqlite3.connect(DB_PATH)
+    con.execute("""CREATE TABLE IF NOT EXISTS llm_calls(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, game_id TEXT, as_of TEXT,
+        stage TEXT, prompt_version TEXT, model TEXT, ok INTEGER, input TEXT, output TEXT)""")
+    con.execute("INSERT INTO llm_calls(ts,game_id,as_of,stage,prompt_version,model,ok,input,output)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (datetime.now(timezone.utc).isoformat(), game_id, as_of.isoformat(), stage,
+                 PROMPT_VERSION[stage], model, int(ok), user, output))
+    con.commit()
+    con.close()
+
+
+def call_json(llm: LLM, model: str, system: str, user: str, schema: type[BaseModel],
+              temperature: float, *, stage: str, game_id: str, as_of: datetime,
+              max_fix: int = 2) -> BaseModel:
+    """调用并用 pydantic 严格校验；不合规则把错误回传给模型要求重写。"""
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    for _ in range(max_fix + 1):
+        raw = llm.chat(model, msgs, temperature)
+        try:
+            obj = schema.model_validate(extract_json(raw))
+            log_call(stage, game_id, as_of, model, user, raw, True)
+            return obj
+        except ValueError as e:         # JSONDecodeError 与 pydantic.ValidationError 均为其子类
+            log_call(stage, game_id, as_of, model, user, raw, False)
+            msgs += [{"role": "assistant", "content": raw},
+                     {"role": "user", "content": f"输出不符合 schema：{str(e)[:500]}\n请只输出修正后的 JSON。"}]
+    raise RuntimeError(f"阶段 {stage} 多次输出不合规")
+
+
+# ============================== 阶段 A：事实抽取 ==============================
+def build_user_a(game: Game, as_of: datetime, injury_text: str, news: list[dict], prior: dict) -> str:
+    news_txt = "\n".join(
+        f"[{n['published_at']} | {n['source']} | {n['tier']}] {n['text']}" for n in news) or "(无)"
+    return f"""<game>
+game_id: {game.game_id}
+tipoff_time: {game.tipoff.isoformat()}
+as_of: {as_of.isoformat()}
+home: {game.home}  away: {game.away}
+</game>
+
+<injury_report>
+{injury_text}
+</injury_report>
+
+<prior>
+{_j(prior)}
+</prior>
+
+<news>
+{news_txt}
+</news>
+
+请输出 JSON，须符合以下 JSON Schema：
+{_j(FactsA.model_json_schema())}"""
+
+
+def extract_facts(llm: LLM, game: Game, as_of: datetime, injury_text: str,
+                  news: list[dict]) -> FactsA:
+    user = build_user_a(game, as_of, injury_text, news, PLACEHOLDER_PRIOR)
+    return call_json(llm, MODEL_A, SYSTEM_A, user, FactsA, TEMP_A,
+                     stage="A", game_id=game.game_id, as_of=as_of)
+
+
+def sanitize_facts(facts: FactsA, prior: dict = PLACEHOLDER_PRIOR) -> FactsA:
+    """代码层兜底：官方 Out 一律为 0；偏离先验的幅度受证据来源等级限制。"""
+    for p in facts.players:
+        base = prior.get(p.status_official)
+        if p.status_official == "Out":
+            p.play_prob = 0.0
+        elif base is not None:
+            m = MAX_MOVE_BY_TIER[p.source_tier]
+            p.play_prob = min(max(p.play_prob, base - m), base + m)
+    return facts
+
+
+# ============================== 市场与数学工具 ==============================
+def devig_two_way(odds_a: float, odds_b: float) -> tuple[float, float]:
+    """按比例法去水（十进制赔率）。更严谨可换 Shin 法。"""
+    ia, ib = 1 / odds_a, 1 / odds_b
+    s = ia + ib
+    return ia / s, ib / s
+
+
+def line_to_margin(home_line: float) -> float:
+    return -home_line
+
+
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def logit(p: float) -> float:
+    p = min(max(p, 1e-6), 1 - 1e-6)
+    return math.log(p / (1 - p))
+
+
+def sigmoid(x: float) -> float:
+    return 1 / (1 + math.exp(-x))
+
+
+def market_summary(market: dict) -> dict:
+    ph, _ = devig_two_way(market["home_odds"], market["away_odds"])
+    return {**market, "no_vig_home_win_prob": round(ph, 4),
+            "current_home_margin": line_to_margin(market["spread_line"])}
+
+
+# ============================== 阶段 B：修正 ==============================
+def build_user_b(base: Baseline, market: dict, facts: FactsA, context: dict) -> str:
+    return f"""<baseline>
+{_j(asdict(base))}
+(spread_mean 为主队预期净胜分，正数=主队占优)
+</baseline>
+
+<market>
+{_j(market_summary(market))}
+(spread_line 为主队视角让分，-4.5 表示主队让 4.5 分)
+</market>
+
+<extracted_features>
+{facts.model_dump_json()}
+</extracted_features>
+
+<context>
+{_j(context)}
+</context>
+
+请输出 JSON，须符合以下 JSON Schema：
+{_j(ReviewB.model_json_schema())}"""
+
+
+def review(llm: LLM, game: Game, as_of: datetime, base: Baseline, market: dict,
+           facts: FactsA, context: dict) -> list[ReviewB]:
+    user = build_user_b(base, market, facts, context)
+    out: list[ReviewB] = []
+    for _ in range(N_SAMPLES_B):        # 顺序采样；需要提速可改线程池，注意限流
+        try:
+            out.append(call_json(llm, MODEL_B, SYSTEM_B, user, ReviewB, TEMP_B,
+                                 stage="B", game_id=game.game_id, as_of=as_of))
+        except RuntimeError:
+            continue
+    return out
+
+
+SIGN = {"home": 1, "away": -1, "over": 1, "under": -1}
+VALID_DIR = {"win_prob": {"home", "away"}, "spread": {"home", "away"}, "total": {"over", "under"}}
+
+
+def sample_deltas(r: ReviewB) -> dict[str, float]:
+    d = {k: 0.0 for k in CAPS}
+    for f in r.factors:
+        if f.priced_in or f.direction not in VALID_DIR[f.affects]:   # 剔除已被市场消化/方向非法
+            continue
+        d[f.affects] += SIGN[f.direction] * f.magnitude * f.confidence
+    return d
+
+
+def aggregate(samples: list[ReviewB]) -> tuple[dict[str, float], dict]:
+    """多次采样取中位数 → 按稳定性降权 → 乘收缩系数 → 截断。"""
+    zero = {k: 0.0 for k in CAPS}
+    if len(samples) < MIN_SAMPLES_B:
+        return zero, {"note": f"有效样本 {len(samples)} < {MIN_SAMPLES_B}，不调整"}
+    per = [sample_deltas(s) for s in samples]
+    adj, diag = {}, {"n_samples": len(samples)}
+    for k, cap in CAPS.items():
+        vals = [p[k] for p in per]
+        med, sd = statistics.median(vals), statistics.pstdev(vals)
+        stability = 1 / (1 + sd / cap)           # 样本间分歧越大，权重越低
+        adj[k] = max(-cap, min(cap, med * SHRINK_K * stability))
+        diag[k] = {"median": round(med, 4), "sd": round(sd, 4), "stability": round(stability, 3)}
+    return adj, diag
+
+
+# ============================== 融合、校准、决策 ==============================
+@dataclass
+class Prediction:
+    home_win_prob: float
+    margin_mean: float
+    margin_sd: float
+    total_mean: float
+    total_sd: float
+    p_home_cover: float      # 主队覆盖盘口让分的概率（忽略走盘）
+    p_over: float            # 大分概率（忽略走盘）
+    adjustments: dict
+
+
+def combine(base: Baseline, adj: dict, market: dict) -> Prediction:
+    m0, m1 = base.spread_mean, base.spread_mean + adj["spread"]
+    # 让分修正按基线的分布传导到胜率，避免胜率与让分互相矛盾
+    p_adj = (base.home_win_prob + adj["win_prob"]
+             + norm_cdf(m1 / base.spread_sd) - norm_cdf(m0 / base.spread_sd))
+    p_adj = min(max(p_adj, 0.01), 0.99)
+    p_mkt, _ = devig_two_way(market["home_odds"], market["away_odds"])
+    p_final = sigmoid(PLATT_A * logit(sigmoid(W["p"] * logit(p_adj) + (1 - W["p"]) * logit(p_mkt)))
+                      + PLATT_B)                 # 先 logit 空间融合，再 Platt 校准
+
+    margin = W["spread"] * m1 + (1 - W["spread"]) * line_to_margin(market["spread_line"])
+    total = W["total"] * (base.total_mean + adj["total"]) + (1 - W["total"]) * market["total_line"]
+    return Prediction(
+        home_win_prob=p_final, margin_mean=margin, margin_sd=base.spread_sd,
+        total_mean=total, total_sd=base.total_sd,
+        p_home_cover=norm_cdf((margin + market["spread_line"]) / base.spread_sd),
+        p_over=norm_cdf((total - market["total_line"]) / base.total_sd),
+        adjustments=adj)
+
+
+def kelly(p: float, dec_odds: float, frac: float = KELLY_FRACTION) -> float:
+    b = dec_odds - 1
+    return max(0.0, (p * b - (1 - p)) / b * frac)
+
+
+def _two_way_bets(market_name: str, p_a: float, name_a: str, odds_a: float,
+                  name_b: str, odds_b: float) -> list[dict]:
+    pm_a, pm_b = devig_two_way(odds_a, odds_b)
+    bets = []
+    for name, p, pm, odds in ((name_a, p_a, pm_a, odds_a), (name_b, 1 - p_a, pm_b, odds_b)):
+        edge, stake = p - pm, kelly(p, odds)
+        if edge >= EDGE_THRESHOLD and stake > 0:
+            bets.append({"market": market_name, "pick": name, "model_p": round(p, 4),
+                         "market_p": round(pm, 4), "edge": round(edge, 4), "odds": odds,
+                         "kelly_stake_frac": round(stake, 4)})
+    return bets
+
+
+def decide(pred: Prediction, market: dict) -> list[dict]:
+    d = DEFAULT_ODDS
+    return (
+        _two_way_bets("moneyline", pred.home_win_prob, "home", market["home_odds"],
+                      "away", market["away_odds"])
+        + _two_way_bets("spread", pred.p_home_cover, "home", market.get("spread_home_odds", d),
+                        "away", market.get("spread_away_odds", d))
+        + _two_way_bets("total", pred.p_over, "over", market.get("over_odds", d),
+                        "under", market.get("under_odds", d)))
+
+
+# ============================== 编排 ==============================
+SNAPSHOTS = [timedelta(hours=24), timedelta(hours=3), timedelta(minutes=90), timedelta(minutes=30)]
+
+
+def run_snapshot(llm: LLM, provider: DataProvider, baseline_model: BaselineModel,
+                 game: Game, as_of: datetime) -> dict:
+    injury_text = provider.injury_report(game, as_of)                  # ① 采集
+    news = provider.news(game, as_of)
+    market = provider.market(game, as_of)
+    context = provider.context(game, as_of)
+
+    facts = sanitize_facts(extract_facts(llm, game, as_of, injury_text, news))   # ②③
+    base = baseline_model.predict(game, facts, as_of)                  # ④ 用新的出战概率重算基线
+    samples = review(llm, game, as_of, base, market, facts, context)   # ⑤
+    adj, diag = aggregate(samples)                                     # ⑥
+    pred = combine(base, adj, market)
+    bets = decide(pred, market)                                        # ⑦
+    return {"game_id": game.game_id, "as_of": as_of.isoformat(), "baseline": asdict(base),
+            "prediction": asdict(pred), "aggregation": diag, "bets": bets,
+            "conflicts": facts.conflicts, "data_gaps": facts.data_gaps}
+
+
+# ============================== 回测辅助：匿名化 ==============================
+class Anonymizer:
+    """回测时把球队/球员名替换成代号，降低 LLM 凭训练记忆「知道」赛果的泄漏风险。
+    用法：对 injury_text / news 文本 / baseline.top_drivers 统一套用。
+    局限：别名、缩写、昵称要自己补全；日期和赛季特征仍可能暴露身份。"""
+
+    def __init__(self, names: list[str]):
+        self.fwd = {n: f"ENTITY_{i:03d}" for i, n in enumerate(sorted(names, key=len, reverse=True))}
+
+    def __call__(self, text: str) -> str:
+        for name, code in self.fwd.items():
+            text = text.replace(name, code)
+        return text
+
+
+# ============================== 离线演示（--dry-run）==============================
+class FakeLLM:
+    def __init__(self):
+        self.n = 0
+
+    def chat(self, model: str, messages: list[dict], temperature: float) -> str:
+        if "信息抽取器" in messages[0]["content"]:
+            return """```json
+{"game_id":"DEMO","as_of":"now","players":[{"name":"Guard X","team":"HOME","status_official":"Questionable",
+"play_prob":0.9,"adjust_reason":"赛前热身","minutes_outlook":"restricted","expected_minutes_delta":-6,
+"absence_reason":"injury","evidence":"已参加热身","source_tier":"T3","published_at":"2026-11-05T09:00:00Z"},
+{"name":"Center Y","team":"HOME","status_official":"Out","play_prob":0.3,"minutes_outlook":"unknown",
+"absence_reason":"injury","evidence":"官方 Out","source_tier":"T1"}],
+"lineup_changes":[{"team":"HOME","type":"small_ball","detail":"中锋缺阵，改打小球","confidence":0.6}],
+"motivation_flags":[],"conflicts":[],"data_gaps":["裁判组未公布"]}
+```"""
+        self.n += 1                      # 让 5 次采样略有差异，测试聚合逻辑
+        mag = [1.5, 2.0, 2.0, 2.5, 1.0][(self.n - 1) % 5]
+        return json.dumps({
+            "adjustments": {"home_win_prob_delta": 0, "spread_delta": 0, "total_delta": mag},
+            "factors": [
+                {"description": "后卫出战概率上升", "affects": "spread", "direction": "home",
+                 "magnitude": 1.0, "confidence": 0.7, "priced_in": True, "evidence_ref": "players[0]"},
+                {"description": "小球阵容提速", "affects": "total", "direction": "over",
+                 "magnitude": mag, "confidence": 0.5, "priced_in": False,
+                 "evidence_ref": "lineup_changes[0]"}],
+            "counter_argument": "若教练仍使用传统双大个，则节奏不会提升",
+            "overall_confidence": 0.4, "no_adjustment_reason": None}, ensure_ascii=False)
+
+
+class DemoProvider:
+    def injury_report(self, game, as_of):
+        return "HOME Guard X - Questionable (ankle); HOME Center Y - Out (knee)"
+
+    def news(self, game, as_of):
+        return [{"published_at": "2026-11-05T09:00:00Z", "source": "LocalBeat", "tier": "T3",
+                 "text": "Guard X 已参加热身，状态良好。"}]
+
+    def market(self, game, as_of):
+        return {"open_spread_line": -5.5, "spread_line": -4.5, "open_total": 226.5,
+                "total_line": 227.5, "home_odds": 1.62, "away_odds": 2.35,
+                "move_log": [{"time": "09:05", "spread": -4.5, "total": 227.5}]}
+
+    def context(self, game, as_of):
+        return {"home_rest_days": 1, "away_rest_days": 0, "away_b2b": True, "altitude_m": 0}
+
+
+class DemoBaseline:
+    def predict(self, game, facts, as_of):
+        return Baseline(home_win_prob=0.64, spread_mean=5.0, spread_sd=12.0,
+                        total_mean=228.0, total_sd=18.0, top_drivers=["阵容强度差", "客队背靠背"])
+
+
+def main() -> None:
+    global MODEL_A, MODEL_B
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--list-models", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.list_models:
+        print("\n".join(OpenCodeLLM().list_models()))
+        return
+    if args.dry_run:
+        MODEL_A = MODEL_B = "fake-model"
+        now = datetime.now(timezone.utc)
+        game = Game("DEMO", "HOME", "AWAY", now + timedelta(minutes=90))
+        result = run_snapshot(FakeLLM(), DemoProvider(), DemoBaseline(), game, now)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    print("实盘模式需要你实现 DataProvider 和 BaselineModel，然后调用 run_snapshot(OpenCodeLLM(), ...)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,269 @@
+"""SQLite 点时库（point-in-time store）。
+
+设计原则：
+  1. 快照表（injury_reports / market_quotes / game_details / news_items）一律
+     append-only、带时间戳，永不 UPDATE 旧行 —— 保证回测按 as_of 重放无泄漏。
+  2. games / teams 是参考数据，允许 upsert。
+  3. 所有时间字段统一 util.utc_iso() 格式（UTC + 秒 + '+00:00'），
+     字符串比较即时间比较。
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime
+
+from .teams import TEAMS
+from .util import UTC, utc_iso
+
+DEFAULT_DB = os.getenv("NBA_DATA_DB", "nba.sqlite")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS games(
+  game_id     TEXT PRIMARY KEY,   -- ESPN event id，如 "401909922"
+  tipoff_utc  TEXT NOT NULL,
+  home        TEXT NOT NULL,      -- ESPN tricode
+  away        TEXT NOT NULL,
+  venue       TEXT,
+  venue_city  TEXT,
+  status      TEXT,               -- pre / in / post
+  espn_date   TEXT,               -- 采集时查询的 ET 日期（参考用）
+  updated_at  TEXT);
+
+CREATE TABLE IF NOT EXISTS teams(
+  tricode   TEXT PRIMARY KEY,
+  espn_id   INTEGER,
+  full_name TEXT, city TEXT, lat REAL, lon REAL, alt REAL);
+
+CREATE TABLE IF NOT EXISTS injury_reports(
+  report_ts  TEXT NOT NULL,       -- 报告发布时刻（UTC iso，来自 PDF 文件名）
+  game_date  TEXT NOT NULL,       -- 行内 Game Date（该行针对哪天的比赛，ET 日期）
+  matchup    TEXT,                -- 如 ATL@WAS（PDF tricode 原样保留）
+  team       TEXT NOT NULL,       -- 球队全名（PDF 原样）
+  player     TEXT NOT NULL,
+  status     TEXT,                -- Out/Doubtful/Questionable/Probable/Available
+  reason     TEXT,
+  fetched_at TEXT,
+  PRIMARY KEY(report_ts, game_date, team, player));
+
+CREATE TABLE IF NOT EXISTS news_items(
+  link_hash    TEXT PRIMARY KEY,  -- sha1(link 或 title)
+  published_at TEXT,
+  source       TEXT,              -- "ESPN"
+  tier         TEXT,              -- 证据等级 T1-T4（采集时定，不让 LLM 猜）
+  title        TEXT,
+  text         TEXT,
+  link         TEXT,
+  team         TEXT,              -- 按哪支队的查询抓到的（ESPN tricode）
+  fetched_at   TEXT);
+CREATE INDEX IF NOT EXISTS idx_news_team_time ON news_items(team, published_at);
+
+CREATE TABLE IF NOT EXISTS market_quotes(
+  game_id    TEXT NOT NULL,
+  book       TEXT NOT NULL,       -- "draftkings"
+  fetched_at TEXT NOT NULL,
+  spread_line      REAL,          -- 主队视角让分（主让4.5 = -4.5）
+  total_line       REAL,
+  home_odds        REAL,          -- 十进制
+  away_odds        REAL,
+  open_spread_line REAL,          -- ESPN 记录的开盘
+  open_total_line  REAL,
+  open_home_odds   REAL,
+  open_away_odds   REAL,
+  spread_home_odds REAL,
+  spread_away_odds REAL,
+  over_odds        REAL,
+  under_odds       REAL,
+  PRIMARY KEY(game_id, book, fetched_at));
+
+CREATE TABLE IF NOT EXISTS game_details(
+  game_id        TEXT NOT NULL,
+  fetched_at     TEXT NOT NULL,
+  officials      TEXT,            -- JSON 数组（裁判，赛前当天才有）
+  injuries_json  TEXT,            -- ESPN summary 伤病兜底（JSON 数组）
+  PRIMARY KEY(game_id, fetched_at));
+
+CREATE TABLE IF NOT EXISTS results(
+  game_id    TEXT PRIMARY KEY,    -- 已完赛比赛（status=post）的最终比分
+  score_home REAL, score_away REAL,
+  updated_at TEXT);
+
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+class Store:
+    def __init__(self, path: str = DEFAULT_DB, readonly: bool = False):
+        self.path = path
+        if readonly:
+            # 分析侧专用：物理只读，防止误写破坏快照表（append-only 语义）。
+            # 需要写库（建表/写快照）请用 collector.py。
+            self.con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+            self.con.row_factory = sqlite3.Row
+            return
+        self.con = sqlite3.connect(path, timeout=30)
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA journal_mode=WAL")
+        self.con.executescript(SCHEMA)
+        self.con.commit()
+        self._seed_teams()
+
+    def close(self) -> None:
+        self.con.close()
+
+    def _seed_teams(self) -> None:
+        for tc, t in TEAMS.items():
+            self.con.execute(
+                "INSERT INTO teams(tricode, full_name, city, lat, lon, alt) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(tricode) DO UPDATE SET full_name=excluded.full_name, "
+                "city=excluded.city, lat=excluded.lat, lon=excluded.lon, alt=excluded.alt",
+                (tc, t["full"], t["city"], t["lat"], t["lon"], t["alt"]))
+        self.con.commit()
+
+    # ================= 写入 =================
+    def upsert_game(self, game_id: str, tipoff_utc: str, home: str, away: str,
+                    venue: str | None, venue_city: str | None, status: str | None,
+                    espn_date: str | None) -> None:
+        self.con.execute(
+            """INSERT INTO games(game_id, tipoff_utc, home, away, venue, venue_city,
+                                 status, espn_date, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(game_id) DO UPDATE SET tipoff_utc=excluded.tipoff_utc,
+                 home=excluded.home, away=excluded.away, venue=excluded.venue,
+                 venue_city=excluded.venue_city, status=excluded.status,
+                 espn_date=excluded.espn_date, updated_at=excluded.updated_at""",
+            (game_id, tipoff_utc, home, away, venue, venue_city, status, espn_date,
+             utc_iso(datetime.now(UTC))))
+        self.con.commit()
+
+    def set_team_espn_id(self, tricode: str, espn_id: int) -> None:
+        self.con.execute("UPDATE teams SET espn_id=? WHERE tricode=?", (espn_id, tricode))
+        self.con.commit()
+
+    def add_injury_rows(self, report_ts: str, rows: list[dict], fetched_at: str) -> int:
+        self.con.executemany(
+            """INSERT OR REPLACE INTO injury_reports(report_ts, game_date, matchup, team,
+                    player, status, reason, fetched_at)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            [(report_ts, r["game_date"], r["matchup"], r["team"], r["player"],
+              r["status"], r["reason"], fetched_at) for r in rows])
+        self.con.commit()
+        return len(rows)
+
+    def add_news_items(self, items: list[dict], fetched_at: str) -> int:
+        import hashlib
+        new = 0
+        for it in items:
+            h = hashlib.sha1((it.get("link") or it.get("title") or "").encode()).hexdigest()
+            cur = self.con.execute(
+                "INSERT OR IGNORE INTO news_items(link_hash, published_at, source, tier, "
+                "title, text, link, team, fetched_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (h, it["published_at"], it.get("source", ""), it.get("tier", "T4"),
+                 it.get("title", ""), it.get("text", ""), it.get("link", ""),
+                 it.get("team"), fetched_at))
+            new += cur.rowcount
+        self.con.commit()
+        return new
+
+    def add_market_quote(self, game_id: str, book: str, fetched_at: str, **q) -> None:
+        cols = ["spread_line", "total_line", "home_odds", "away_odds", "open_spread_line",
+                "open_total_line", "open_home_odds", "open_away_odds",
+                "spread_home_odds", "spread_away_odds", "over_odds", "under_odds"]
+        vals = [q.get(c) for c in cols]
+        self.con.execute(
+            f"INSERT OR REPLACE INTO market_quotes(game_id, book, fetched_at, "
+            f"{','.join(cols)}) VALUES(?,?,?,{','.join('?' * len(cols))})",
+            [game_id, book, fetched_at, *vals])
+        self.con.commit()
+
+    def add_game_details(self, game_id: str, fetched_at: str,
+                         officials: str | None, injuries_json: str | None) -> None:
+        self.con.execute(
+            "INSERT OR REPLACE INTO game_details(game_id, fetched_at, officials, injuries_json) "
+            "VALUES(?,?,?,?)", (game_id, fetched_at, officials, injuries_json))
+        self.con.commit()
+
+    def upsert_result(self, game_id: str, score_home: float, score_away: float) -> None:
+        self.con.execute(
+            "INSERT OR REPLACE INTO results(game_id, score_home, score_away, updated_at) "
+            "VALUES(?,?,?,?)",
+            (game_id, score_home, score_away, utc_iso(datetime.now(UTC))))
+        self.con.commit()
+
+    def rating_results(self, since_iso: str, as_of_iso: str) -> list[sqlite3.Row]:
+        """力量评级与回测用的历史比赛结果。tipoff < as_of 保证点时正确性：
+        as_of 在开赛前的回测时刻，这场之后的比分不可能被看到。"""
+        return self.con.execute(
+            """SELECT g.game_id, g.tipoff_utc, g.home, g.away, r.score_home, r.score_away
+               FROM results r JOIN games g ON g.game_id = r.game_id
+               WHERE g.tipoff_utc>=? AND g.tipoff_utc<? AND r.score_home IS NOT NULL
+                 AND r.score_away IS NOT NULL
+               ORDER BY g.tipoff_utc""", (since_iso, as_of_iso)).fetchall()
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", (key, value))
+        self.con.commit()
+
+    # ================= 查询（全部 as_of 感知） =================
+    def games_in_window(self, t0_iso: str, t1_iso: str, status: str | None = None) -> list[sqlite3.Row]:
+        sql = "SELECT * FROM games WHERE tipoff_utc>=? AND tipoff_utc<=?"
+        args: list = [t0_iso, t1_iso]
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        sql += " ORDER BY tipoff_utc"
+        return self.con.execute(sql, args).fetchall()
+
+    def game_by_id(self, game_id: str) -> sqlite3.Row | None:
+        return self.con.execute("SELECT * FROM games WHERE game_id=?", (game_id,)).fetchone()
+
+    def market_history(self, game_id: str, book: str, as_of_iso: str) -> list[sqlite3.Row]:
+        return self.con.execute(
+            "SELECT * FROM market_quotes WHERE game_id=? AND book=? AND fetched_at<=? "
+            "ORDER BY fetched_at", (game_id, book, as_of_iso)).fetchall()
+
+    def latest_market(self, game_id: str, book: str, as_of_iso: str) -> sqlite3.Row | None:
+        rows = self.market_history(game_id, book, as_of_iso)
+        return rows[-1] if rows else None
+
+    def injury_rows(self, game_date: str, team_fulls: tuple[str, str], as_of_iso: str) -> list[sqlite3.Row]:
+        """该 ET 日期、这两支球队，取 as_of 前最后一次报告里的行。"""
+        return self.con.execute(
+            """SELECT * FROM injury_reports
+               WHERE game_date=? AND team IN (?,?) AND report_ts<=?
+                 AND report_ts=(SELECT MAX(ir2.report_ts) FROM injury_reports ir2
+                                WHERE ir2.game_date=? AND ir2.team IN (?,?) AND ir2.report_ts<=?)
+               ORDER BY team, player""",
+            (game_date, *team_fulls, as_of_iso, game_date, *team_fulls, as_of_iso)).fetchall()
+
+    def news_for_teams(self, teams: tuple[str, str], as_of_iso: str, since_iso: str,
+                       limit: int = 40) -> list[sqlite3.Row]:
+        return self.con.execute(
+            "SELECT * FROM news_items WHERE team IN (?,?) AND published_at<=? AND published_at>=? "
+            "ORDER BY published_at DESC LIMIT ?",
+            (*teams, as_of_iso, since_iso, limit)).fetchall()
+
+    def last_game_before(self, tricode: str, before_iso: str) -> sqlite3.Row | None:
+        return self.con.execute(
+            "SELECT * FROM games WHERE tipoff_utc<? AND (home=? OR away=?) "
+            "ORDER BY tipoff_utc DESC LIMIT 1", (before_iso, tricode, tricode)).fetchone()
+
+    def latest_game_details(self, game_id: str, as_of_iso: str) -> sqlite3.Row | None:
+        return self.con.execute(
+            "SELECT * FROM game_details WHERE game_id=? AND fetched_at<=? "
+            "ORDER BY fetched_at DESC LIMIT 1", (game_id, as_of_iso)).fetchone()
+
+    def upcoming_teams(self, t0_iso: str, t1_iso: str) -> list[str]:
+        rows = self.con.execute(
+            "SELECT DISTINCT home AS t FROM games WHERE tipoff_utc BETWEEN ? AND ? "
+            "UNION SELECT DISTINCT away FROM games WHERE tipoff_utc BETWEEN ? AND ?",
+            (t0_iso, t1_iso, t0_iso, t1_iso)).fetchall()
+        return sorted(r["t"] for r in rows)
+
+    def team_espn_id(self, tricode: str) -> int | None:
+        r = self.con.execute("SELECT espn_id FROM teams WHERE tricode=?", (tricode,)).fetchone()
+        return r["espn_id"] if r else None
+
+    def meta(self, key: str) -> str | None:
+        r = self.con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else None

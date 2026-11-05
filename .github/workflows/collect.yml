@@ -1,0 +1,40 @@
+name: nba-collect
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"     # every 30 min UTC (GitHub may round to :00/:30)
+  workflow_dispatch:           # manual trigger (backfill)
+
+concurrency:
+  group: nba-collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install pdfplumber
+      - name: Collect
+        run: |
+          python collector.py games
+          python collector.py results --results-days 10
+          python collector.py summaries
+          python collector.py injuries
+          python collector.py news
+      - name: Commit updated DB
+        run: |
+          git config user.name "nba-collect-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nba.sqlite
+          if git diff --cached --quiet; then
+            echo "DB unchanged, nothing to commit"
+          else
+            git commit -m "data sync $(date -u +%FT%TZ)"
+            git push
+          fi

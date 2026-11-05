@@ -1,0 +1,38 @@
+# Register the NBA data collector scheduled task (current user, no admin needed).
+# Strategy: plain `schtasks /create` (native indefinite 30-min repetition, no XML
+# encoding traps, no PS5.1 Repetition pitfalls), action points at run_collect.bat.
+# Then patch StartWhenAvailable=True via Set-ScheduledTask so missed runs
+# (sleep/shutdown) are made up automatically.
+#
+# Usage:   powershell -ExecutionPolicy Bypass -File C:\nba_forecast\tasks\register.ps1
+# Remove:  schtasks /delete /tn nba_collect /f
+
+schtasks /create /tn nba_collect /tr "C:\nba_forecast\run_collect.bat" `
+    /sc minute /mo 30 /st 00:00 /f | Out-Null
+
+$task = Get-ScheduledTask -TaskName nba_collect
+$settings = $task.Settings
+$settings.StartWhenAvailable = $true          # catch up missed runs after sleep/off
+$settings.WakeToRun = $true                   # wake the PC from sleep to collect
+$settings.DisallowStartIfOnBatteries = $false # run on battery too (laptop)
+$settings.StopIfGoingOnBatteries = $false
+Set-ScheduledTask -TaskName nba_collect -Settings $settings | Out-Null
+
+# ---- nba_analyze: daily 20:00 local, run run_live.py --hours 36 ----
+# StartWhenAvailable only (no WakeToRun): if the PC was asleep at 20:00 the
+# analysis runs at next wake instead of waking hardware to spend LLM money.
+schtasks /create /tn nba_analyze /tr "C:\nba_forecast\run_analyze.bat" `
+    /sc daily /st 20:00 /f | Out-Null
+
+$task2 = Get-ScheduledTask -TaskName nba_analyze
+$settings2 = $task2.Settings
+$settings2.StartWhenAvailable = $true
+$settings2.WakeToRun = $false
+$settings2.DisallowStartIfOnBatteries = $false
+$settings2.StopIfGoingOnBatteries = $false
+Set-ScheduledTask -TaskName nba_analyze -Settings $settings2 | Out-Null
+
+schtasks /query /tn nba_collect /fo LIST
+schtasks /query /tn nba_analyze /fo LIST
+schtasks /run /tn nba_collect
+Write-Output "Registered (and triggered) nba_collect; nba_analyze fires daily 20:00 (log: logs\analyze.log)."

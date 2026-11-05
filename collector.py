@@ -1,0 +1,225 @@
+"""采集器 CLI —— 把各源数据写入点时库（append-only）。
+
+用法（在项目根目录执行）：
+  python collector.py games        # 刷新赛程（昨天/今天/明天的 ET 日期）
+  python collector.py results --results-days 45   # 回填完赛比分（首次建仓）
+  python collector.py summaries    # 拉未来 36h 内赛前比赛的盘口+裁判+伤病兜底
+  python collector.py injuries     # 探测并解析官方伤病报告 PDF（今天+昨天）
+  python collector.py news         # 拉未来 48h 有比赛球队的新闻
+  python collector.py all          # 依序执行以上全部
+
+建议节奏（对应流水线 SNAPSHOTS 24h/3h/90m/30m，用任务计划程序）：
+  每 30 分钟: python collector.py all
+  盘口历史(move_log)靠反复抓 summaries 积累；越早开始跑，回测数据越厚。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from datetime import datetime, timedelta, timezone
+
+# .env 提前加载（NBA_DATA_DB / NBA_DB 等在模块 import 与 main() 里都要用）
+from nba_data.dotenv import load_dotenv
+
+load_dotenv()
+
+from nba_data import espn, injpdf
+from nba_data.store import Store
+from nba_data.util import et_now, parse_iso, utc_iso
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def cmd_games(store: Store, lookback: int = 1, lookahead: int = 2) -> None:
+    et = et_now()
+    days = [et.date() + timedelta(days=off)
+            for off in range(-lookback, lookahead + 1)]
+    n = 0
+    espn_ids: dict[str, int] = {}
+    for d in days:
+        try:
+            evs = espn.fetch_scoreboard(d.strftime("%Y%m%d"))
+        except Exception as e:
+            print(f"games: {d} fetch fail: {type(e).__name__} {e}")
+            continue
+        for g in espn.parse_games(evs):
+            store.upsert_game(g["game_id"], utc_iso(parse_iso(g["tipoff_utc"])),
+                              g["home"], g["away"], g["venue"], g["venue_city"],
+                              g["status"], d.isoformat())
+            espn_ids.update(g["espn_ids"])
+            n += 1
+        time.sleep(0.4)
+    # espn_id 也可以从 /teams 拿一次，双保险
+    for tid, tc, _full in espn.fetch_teams():
+        espn_ids.setdefault(tc, tid)
+    for tc, tid in espn_ids.items():
+        try:
+            store.set_team_espn_id(tc, tid)
+        except Exception:
+            pass
+    print(f"games: upserted {n} game(s) across {len(days)} ET date(s)")
+
+
+def cmd_results(store: Store, days: int = 3) -> None:
+    """回填/增量更新完赛比分（status=post）。首次建仓建议 --days 45。
+    顺带把历史日期的 games 也补进库（rest/背靠背计算需要它们）。"""
+    et = et_now()
+    n_games = 0
+    for off in range(-days, 0):
+        d = et.date() + timedelta(days=off)
+        try:
+            evs = espn.fetch_scoreboard(d.strftime("%Y%m%d"))
+        except Exception as e:
+            print(f"results: {d} fetch fail: {type(e).__name__} {e}")
+            continue
+        for g in espn.parse_games(evs):
+            store.upsert_game(g["game_id"], utc_iso(parse_iso(g["tipoff_utc"])),
+                              g["home"], g["away"], g["venue"], g["venue_city"],
+                              g["status"], d.isoformat())
+            n_games += 1
+            if g["status"] == "post" and g["score_home"] is not None:
+                store.upsert_result(g["game_id"], g["score_home"], g["score_away"])
+        time.sleep(0.4)
+    n_res = store.con.execute("SELECT COUNT(*) n FROM results").fetchone()["n"]
+    print(f"results: upserted {n_games} game(s) from {days} ET date(s); "
+          f"results table now has {n_res} game(s)")
+
+
+def cmd_summaries(store: Store, hours: int = 36) -> None:
+    now = _now()
+    games = store.games_in_window(utc_iso(now), utc_iso(now + timedelta(hours=hours)),
+                                  status="pre")
+    print(f"summaries: {len(games)} pre-game(s) within {hours}h")
+    for g in games:
+        try:
+            s = espn.fetch_summary(g["game_id"])
+        except Exception as e:
+            print(f"  [{g['game_id']}] fetch fail: {type(e).__name__} {e}")
+            continue
+        mk = espn.parse_market(s)
+        if mk:
+            book = mk.pop("book")
+            store.add_market_quote(g["game_id"], book, utc_iso(now), **mk)
+        store.add_game_details(
+            g["game_id"], utc_iso(now),
+            officials=json.dumps(espn.parse_officials(s), ensure_ascii=False),
+            injuries_json=json.dumps(espn.parse_injuries_fallback(s), ensure_ascii=False))
+        tag = "no odds" if not mk else \
+            f"spread={mk['spread_line']} total={mk['total_line']} ml={mk['home_odds']}/{mk['away_odds']}"
+        print(f"  [{g['game_id']}] {g['away']}@{g['home']} {tag}")
+        time.sleep(0.6)
+
+
+def cmd_injuries(store: Store) -> None:
+    et = et_now()
+    now_iso = utc_iso(_now())
+    found = 0
+    for report_ts, url, day, stamp, et_dt in injpdf.probe_reports(et):
+        cache_key = f"injmiss:{day}_{stamp}"
+        if store.meta(cache_key):
+            continue
+        try:
+            data = injpdf.fetch_pdf(url)
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if code in (403, 404):
+                # 已过发布窗口 30 分钟仍未出现 => 该时刻确实没有报告，缓存住不再探测
+                if et_dt <= et - timedelta(minutes=30):
+                    store.set_meta(cache_key, "miss")
+                continue
+            print(f"  {day} {stamp}: {type(e).__name__} {e}")
+            continue
+        try:
+            rows = injpdf.parse_pdf(data)
+        except Exception as e:
+            print(f"  {day} {stamp}: parse fail {type(e).__name__} {e}")
+            continue
+        n = store.add_injury_rows(report_ts, rows, now_iso)
+        found += 1
+        print(f"  report {day} {stamp}: {n} row(s)")
+    print(f"injuries: ingested {found} report(s)")
+
+
+def cmd_news(store: Store, hours: int = 48) -> None:
+    now = _now()
+    teams = store.upcoming_teams(utc_iso(now), utc_iso(now + timedelta(hours=hours)))
+    print(f"news: {len(teams)} team(s) with games in next {hours}h")
+    total = 0
+    for tc in teams:
+        espn_id = store.team_espn_id(tc)
+        if not espn_id:
+            print(f"  {tc}: no espn_id (run collector.py games first), skip")
+            continue
+        try:
+            arts = espn.fetch_team_news(espn_id, limit=50)
+        except Exception as e:
+            print(f"  {tc}: {type(e).__name__} {e}")
+            continue
+        items = espn.parse_news(arts, team=tc)
+        added = store.add_news_items(items, utc_iso(now))
+        total += added
+        print(f"  {tc}: {len(items)} fetched, {added} new")
+        time.sleep(0.4)
+    print(f"news: {total} new item(s) total")
+
+
+def cmd_status(store: Store) -> None:
+    """自检：确认调度是否真的在跑、数据覆盖到哪。"""
+    now = datetime.now(timezone.utc)
+    last = store.meta("last_collect")
+    if last:
+        age = now - parse_iso(last)
+        print(f"last_collect: {last}  (age {age//timedelta(minutes=1):.0f} min)")
+
+    def count(sql: str) -> int:
+        return store.con.execute(sql).fetchone()["n"]
+
+    print(f"games:          {count('SELECT COUNT(*) n FROM games')}")
+    print(f"results:        {count('SELECT COUNT(*) n FROM results')}")
+    print(f"market_quotes:  {count('SELECT COUNT(*) n FROM market_quotes')}  "
+          f"(latest: {count('SELECT MAX(fetched_at) n FROM market_quotes')})")
+    print(f"injury_reports: {count('SELECT COUNT(*) n FROM injury_reports')}  "
+          f"(latest report: {count('SELECT MAX(report_ts) n FROM injury_reports')})")
+    print(f"news_items:     {count('SELECT COUNT(*) n FROM news_items')}")
+    print(f"game_details:   {count('SELECT COUNT(*) n FROM game_details')}")
+    n_wayback = count("SELECT COUNT(*) n FROM meta WHERE key LIKE 'injmiss%'")
+    print(f"injmiss cache:  {n_wayback}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["games", "results", "summaries", "injuries", "news",
+                                    "all", "status"])
+    ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
+    ap.add_argument("--results-days", type=int, default=3,
+                    help="results 命令回填的天数（首次建仓用 --results-days 45）")
+    args = ap.parse_args()
+
+    store = Store(args.db)
+    try:
+        if args.cmd == "status":
+            cmd_status(store)
+            return
+        if args.cmd in ("games", "all"):
+            cmd_games(store)
+        if args.cmd in ("results", "all"):
+            cmd_results(store, days=args.results_days)
+        if args.cmd in ("summaries", "all"):
+            cmd_summaries(store)
+        if args.cmd in ("injuries", "all"):
+            cmd_injuries(store)
+        if args.cmd in ("news", "all"):
+            cmd_news(store)
+        # 心跳：任何一次成功采集后记录（status 自检看这里）
+        store.set_meta("last_collect", utc_iso(datetime.now(timezone.utc)))
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()
