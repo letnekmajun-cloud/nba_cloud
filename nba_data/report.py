@@ -131,3 +131,87 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
 
     lines.append("")
     return "\n".join(lines)
+
+
+def replay(jsonl_path: str, db_path: str = "nba.sqlite",
+           out_dir: str = "reports") -> None:
+    """从机器档（results.jsonl）补生成人类可读报告。
+    常见场景：分析跑在报告功能上线之前（如 2026-11-05 的 35 分钟全流程）。
+    market 按每场分析自己的 as_of 取，move_log 不会混入之后的新报价。"""
+    import json
+    import os
+    import sys
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    from nba_llm_pipeline import Game
+    from .provider import StoreProvider
+    from .store import Store
+    from .util import in_et, parse_iso
+
+    store = Store(db_path, readonly=True)
+    provider = StoreProvider(store)
+    meta = {"baseline": "PowerRatingsBaseline", "model_weight": 0.7,
+            "model_a": "(见 llm_calls.sqlite 审计库)", "model_b": "(同左)"}
+
+    latest: dict[str, dict] = {}
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            r = json.loads(line)
+            latest[r["game_id"]] = r        # 同场重复时取最新
+
+    for r in latest.values():
+        row = store.game_by_id(r["game_id"])
+        if row is None:
+            print(f"skip {r['game_id']}: not in games table")
+            continue
+        game = Game(game_id=r["game_id"], home=row["home"], away=row["away"],
+                    tipoff=parse_iso(row["tipoff_utc"]))
+        as_of = parse_iso(r.get("as_of") or row["tipoff_utc"])
+        market = None
+        try:
+            market = provider.market(game, as_of)
+        except Exception:
+            pass
+        # 从审计库回填当时的模型名（回放历史记录时 meta 无法自证）
+        meta_game = dict(meta)
+        try:
+            import sqlite3
+            con = sqlite3.connect("llm_calls.sqlite", timeout=15)
+            con.row_factory = sqlite3.Row
+            for r0 in con.execute(
+                    """SELECT stage, model FROM llm_calls
+                       WHERE game_id=? AND substr(as_of,1,16)=? AND ok=1
+                       GROUP BY stage, model""",
+                    (r["game_id"], as_of.strftime("%Y-%m-%dT%H:%M"))):
+                if r0["stage"] == "A" and r0["model"]:
+                    meta_game["model_a"] = r0["model"]
+                if r0["stage"] == "B" and r0["model"]:
+                    meta_game["model_b"] = r0["model"]
+            con.close()
+        except Exception:
+            pass
+        rep = render_game_report(r, market, game, meta_game)
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, f"analysis_{in_et(as_of):%Y-%m-%d}.md")
+        with open(out_path, "a", encoding="utf-8-sig") as f:
+            f.write(rep + "\n---\n\n")
+        print(f"rendered {game.game_id} -> {out_path}")
+    store.close()
+
+
+def main() -> None:
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("jsonl", help="results.jsonl 机器档路径")
+    ap.add_argument("--db", default="nba.sqlite")
+    ap.add_argument("--out-dir", default="reports")
+    args = ap.parse_args()
+    replay(args.jsonl, args.db, args.out_dir)
+
+
+if __name__ == "__main__":
+    main()
