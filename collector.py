@@ -27,6 +27,7 @@ load_dotenv()
 
 from nba_data import espn, injpdf
 from nba_data import alerts
+from nba_data import bdl
 from nba_data.store import Store
 from nba_data.util import et_now, parse_iso, utc_iso
 
@@ -95,6 +96,12 @@ def cmd_results(store: Store, days: int = 3) -> None:
     n_res = store.con.execute("SELECT COUNT(*) n FROM results").fetchone()["n"]
     print(f"results: upserted {n_games} game(s) from {days + 1} ET date(s); "
           f"results table now has {n_res} game(s)")
+    # BDL 双通道：兜底（ESPN 漏的部分补上）+ 交叉校验（比分不一致时告警）
+    if bdl.enabled():
+        n_bdl = 0
+        for d in days:
+            n_bdl += bdl.fetch_final_scores(store, d.isoformat())
+        print(f"results: BDL pass processed {n_bdl} fill(s)/check(s)")
     # 自动对账：新比分入库后立即结算待账预测
     try:
         from nba_data.grading import grade_pending

@@ -16,13 +16,17 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
       "Accept": "application/json,text/plain,*/*"}
 
 
-def http_get(url: str, timeout: int = 30, retries: int = 3, binary: bool = False):
+def http_get(url: str, timeout: int = 30, retries: int = 3, binary: bool = False,
+             headers: dict | None = None):
     """GET。网络类错误（超时/重置）指数退避重试；HTTP 4xx/5xx 立刻抛出，
     由调用方区分（伤病 PDF 用 403 表示「该时刻未发布报告」）。"""
     last: Exception | None = None
     for i in range(retries):
         try:
-            req = urllib.request.Request(url, headers=UA)
+            req_headers = dict(UA)
+            if headers:
+                req_headers.update(headers)
+            req = urllib.request.Request(url, headers=req_headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = r.read()
             return data if binary else data.decode("utf-8", "replace")
