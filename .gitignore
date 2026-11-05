@@ -13,3 +13,4 @@ nba_cloud.sqlite
 nba.sqlite-shm
 nba.sqlite-wal
 results.jsonl
+reports/

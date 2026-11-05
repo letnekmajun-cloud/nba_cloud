@@ -6,8 +6,11 @@ Set-Location C:\nba_forecast
 if (-not (Test-Path logs)) { New-Item -ItemType Directory -Path logs | Out-Null }
 Add-Type -AssemblyName PresentationFramework
 
-# ---- 1. 跑分析（stdout 汇流进包装层已打开的 analyze.log，切勿再开重定向）----
-& cmd /c '"C:\Users\cn1st\AppData\Local\Programs\Python\Python314\python.exe" run_live.py --hours 36'
+# ---- 1. 跑分析：开一个带标题的实时控制台窗口滚动显示明细（process visible）----
+$py = "C:\Users\cn1st\AppData\Local\Programs\Python\Python314\python.exe"
+$inner = "/c chcp 65001 >nul && title NBA 自动分析 && `"$py`" run_live.py --hours 36"
+Start-Process -FilePath "cmd.exe" -ArgumentList $inner `
+    -WorkingDirectory "C:\nba_forecast" -WindowStyle Normal -Wait | Out-Null
 
 # ---- 2. 汇总今日报告 ----
 $today = Get-Date -Format "yyyy-MM-dd"
