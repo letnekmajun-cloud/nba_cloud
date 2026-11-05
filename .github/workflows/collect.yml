@@ -2,7 +2,8 @@ name: nba-collect
 
 on:
   schedule:
-    - cron: "*/30 * * * *"     # every 30 min UTC (GitHub may round to :00/:30)
+    - cron: "0 * * * *"        # every hour UTC (private repo free tier ~2000 min/mo;
+                               # 1-2 min per run keeps us safely under the cap)
   workflow_dispatch:           # manual trigger (backfill)
 
 concurrency:
