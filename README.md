@@ -60,17 +60,29 @@ python run_live.py --hours 18 --fake-llm   # 端到端验证（不调 LLM API）
 `KEY=value`、带引号带 `#` 的值、`export` 前缀、`#` 注释）：
 
 ```ini
-OPENCODE_API_KEY=
-# OpenCode Go 订阅的规范端点（zen/v1 会报缺会话头）
-OPENCODE_BASE_URL=https://opencode.ai/inference/go/openai/v1
-OPENCODE_MODEL_A=          # 阶段 A 抽取，可用便宜模型
-OPENCODE_MODEL_B=          # 阶段 B 判断，建议强模型（用 --list-models 查 Go 可用列表）
+# LLM 服务商：默认 Command Code（OpenAI 兼容 + Anthropic /messages，Bearer 鉴权）
+CMD_API_KEY=
+# CMD_BASE_URL=https://api.commandcode.ai/provider/v1     # 默认值，一般不用写
+CMD_MODEL_A=               # 阶段 A 抽取，可用便宜/快的模型
+CMD_MODEL_B=               # 阶段 B 判断，建议强模型
+# 可选
+# LLM_TIMEOUT=90           # 单次请求超时秒数；推理型模型阶段 B 较慢时调大（如 240）
+# LLM_MAX_TOKENS=8192      # 仅 Claude 的 /messages 路径使用
 NBA_DATA_DB=nba.sqlite
 NBA_DB=llm_calls.sqlite
 ```
 
-Go 订阅要求客户端带 `x-opencode-session` 会话头与自定义 User-Agent，
-`OpenCodeLLM` 已自动处理（`OPENCODE_SESSION_ID` 可选固定会话）。
+变量前缀按优先级取 `LLM_*` > `COMMANDCODE_*` > `CMD_*` > `OPENCODE_*`（旧）：
+取**第一个设置了 `*_API_KEY` 的前缀**，`BASE_URL` / `MODEL_A` / `MODEL_B` 都从同一前缀读，
+所以 `.env` 里残留的旧 `OPENCODE_*` 不会和新 key 串用。**新增 `CMD_API_KEY` 的同时，
+务必把 `CMD_MODEL_A` / `CMD_MODEL_B` 也写进去**，否则会提示配置不全并退回 FakeLLM。
+
+Command Code 的路由规则（`LLMClient` 已自动处理）：
+- **Claude 系列**（模型 ID 不带 `/`，如 `claude-sonnet-5-5`）只支持 Anthropic `/messages`，
+  发到 `/chat/completions` 会返回 400；其余模型（`deepseek/…`、`gpt-…`、`z-ai/…` 等）走 `/chat/completions`。
+- 某些模型不接受自定义 `temperature`（400 且报错含 temperature）：自动去掉后重试，并记住该模型。
+- 401/403/413 等配置、权限类错误不重试，直接报错（阶段 B 不会把它当成"样本不足"吞掉）；429/5xx 指数退避重试。
+- 用 `python nba_llm_pipeline.py --list-models` 查可用模型及各自支持的端点。
 
 真实环境变量可覆盖 `.env` 同名键（方便临时调试不改文件）。
 选好模型填入后，无需 `set` 环境变量即可直接真实运行：
