@@ -16,6 +16,8 @@ $settings.StartWhenAvailable = $true          # catch up missed runs after sleep
 $settings.WakeToRun = $true                   # wake the PC from sleep to collect
 $settings.DisallowStartIfOnBatteries = $false # run on battery too (laptop)
 $settings.StopIfGoingOnBatteries = $false
+$settings.ExecutionTimeLimit = 'PT1H'         # hung instance auto-killed after 1h,
+                                              # otherwise it blocks all future firings
 Set-ScheduledTask -TaskName nba_collect -Settings $settings | Out-Null
 
 # ---- nba_analyze: daily 20:00 local, run run_live.py (window auto-set by Beijing-time rule) ----
@@ -30,6 +32,7 @@ $settings2.StartWhenAvailable = $true   # 错过（如睡着）在下次唤醒�
 $settings2.WakeToRun = $false           # 不为分析唤醒硬件（省 LLM 预算）
 $settings2.DisallowStartIfOnBatteries = $false
 $settings2.StopIfGoingOnBatteries = $false
+$settings2.ExecutionTimeLimit = 'PT4H'  # 分析约 1-1.5h，留足余量防误杀
 Set-ScheduledTask -TaskName nba_analyze -Settings $settings2 | Out-Null
 
 # ---- daily_kickoff: at log on, merge cloud data + self check + popup ----
