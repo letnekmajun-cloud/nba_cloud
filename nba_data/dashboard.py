@@ -316,7 +316,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 <title>NBA 数据面板</title><style>{_CSS}</style>
 <header><h1>NBA 预测系统 · 数据面板</h1>
 <div class="muted">生成于 {utc_iso_bj(now)}（北京时间）｜ 数据截至上次采集 ｜
-刷新：双击 run_dashboard.bat 或等下次开机例行</div></header>
+自动刷新：每 30 分钟采集后（电脑开机期间）；手动：双击 run_dashboard.bat</div></header>
 <nav><a href="#overview">总览</a>{nav}</nav>
 <main>{overview}{''.join(sections)}
 <p class="muted">来源：nba.sqlite（ESPN 采集 + 云端 data 分支合并）与 analysis.sqlite（预测账本）。
