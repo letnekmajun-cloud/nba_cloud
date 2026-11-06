@@ -3,8 +3,9 @@
 发现路径（来自开源包 nbainjuries 的逆向，本机已实测可用）：
   https://ak-static.cms.nba.com/referee/injury/Injury-Report_<YYYY-MM-DD>_<hh_mmPP>.pdf
   - 2025-12-22 起为 15 分钟粒度文件名（05_30PM）；此前为整点（05PM）。
-  - 报告按需发布：约 17:30 ET 的每日主报告 + 赛前多次更新；
-    背靠背第二场按规则 13:00 ET 当天申报。
+  - 全天候持续发布（官方页 2026-11-06 实测：00:00 AM ET 起每 15 分钟一版，通宵不断）。
+    官方规则：前一天 5PM（当地时间）完成申报；比赛日 11AM-1PM（早场 8-10AM）
+    提交比赛日报，之后全天持续更新。
   - 未发布的时刻返回 403（可用作存在性探测）。
   - 行内 Game Date 可能晚于报告日期（前一天 17:00 前申报次日出场状态）。
 
@@ -19,10 +20,9 @@ from .util import ET, http_get, utc_iso
 
 URL = "https://ak-static.cms.nba.com/referee/injury/Injury-Report_{date}_{time}.pdf"
 
-# 报告可能发布的 ET 时刻（文件名片段）
-STAMPS = ["01_00PM", "03_00PM", "05_00PM", "05_15PM", "05_30PM", "05_45PM",
-          "06_00PM", "06_15PM", "06_30PM", "06_45PM", "07_00PM", "07_30PM",
-          "08_00PM", "08_30PM", "09_00PM", "09_30PM", "10_00PM", "10_30PM", "11_00PM"]
+# 报告可能发布的 ET 时刻（文件名片段）：全天候每 15 分钟一版（AM/PM 全覆盖）
+STAMPS = [datetime(2000, 1, 1, h, m).strftime("%I_%M%p")
+          for h in range(24) for m in (0, 15, 30, 45)]
 
 # 表格 7 列的 x 边界（points）。来自 tabula 24-25 版式参数，2026-11 实测仍然对齐。
 # 若 NBA 改版 PDF，需要重新标定这组边界。
