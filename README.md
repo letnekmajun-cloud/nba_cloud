@@ -52,7 +52,7 @@ PDF 表格版式（已逆向）：记录间距 36pt；**Reason 双行文本分�
 ```bash
 pip install -r requirements.txt       # openai 仅真实 LLM 模式需要（见该文件注释）
 python collector.py all                # 采集：赛程/盘口/伤病/新闻
-python run_live.py --hours 18 --fake-llm   # 端到端验证（不调 LLM API）
+python run_live.py --hours 18 --fake-llm   # 端到端验证（显式 FakeLLM，不调 LLM API）
 ```
 
 配置一律写在项目根目录的 **`.env`**（零依赖加载器 `nba_data/dotenv.py`，
@@ -75,7 +75,12 @@ NBA_DB=llm_calls.sqlite
 变量前缀按优先级取 `LLM_*` > `COMMANDCODE_*` > `CMD_*` > `OPENCODE_*`（旧）：
 取**第一个设置了 `*_API_KEY` 的前缀**，`BASE_URL` / `MODEL_A` / `MODEL_B` 都从同一前缀读，
 所以 `.env` 里残留的旧 `OPENCODE_*` 不会和新 key 串用。**新增 `CMD_API_KEY` 的同时，
-务必把 `CMD_MODEL_A` / `CMD_MODEL_B` 也写进去**，否则会提示配置不全并退回 FakeLLM。
+务必把 `CMD_MODEL_A` / `CMD_MODEL_B` 也写进去**。
+
+**配置不全不会产生假数据。** 缺 key、缺模型或没装 `openai` 包时，`run_live.py` 不做任何分析：
+写一份「分析为空」报告（`reports/analysis_<日期>.md`，注明缺哪几项；若模型留在旧前缀下会提示改名），
+打印 `ANALYSIS EMPTY: …` 并以退出码 2 结束，每晚 20:00 的弹窗也会显示原因。
+只有显式加 `--fake-llm` 才会使用 FakeLLM（仅用于验证数据链路，输出不是真实预测）。
 
 Command Code 的路由规则（`LLMClient` 已自动处理）：
 - **Claude 系列**（模型 ID 不带 `/`，如 `claude-sonnet-5-5`）只支持 Anthropic `/messages`，

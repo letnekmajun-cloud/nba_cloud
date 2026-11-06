@@ -27,6 +27,11 @@ if (Test-Path $reportPath) {
     $nGames = ([regex]::Matches($text, "^## ", [System.Text.RegularExpressions.RegexOptions]::Multiline)).Count
     $nBets  = ([regex]::Matches($text, "Kelly 仓位 +\d")).Count
     $reportLine = "本次分析覆盖 $nGames 场，下注建议 $nBets 条"
+    # run_live 在 LLM 配置不全时写"# 分析为空"报告（不产生预测、不用假数据），把原因带进弹窗
+    if ($text -match '(?m)^# 分析为空') {
+        $why = [regex]::Match($text, '(?m)^- 原因：(.+)$').Groups[1].Value.Trim()
+        $reportLine = "$reportLine`n分析为空（未生成预测，未使用假数据）：$why"
+    }
 }
 
 $msg = "NBA 自动分析完成（$(Get-Date -Format 'HH:mm'))`n`n$reportLine`n" +
