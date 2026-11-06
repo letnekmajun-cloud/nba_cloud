@@ -10,6 +10,8 @@
   LLM_MODEL_A（抽取）/ LLM_MODEL_B（判断）
   前缀也可用 COMMANDCODE_* / CMD_* / 旧的 OPENCODE_*（取第一个设置了 *_API_KEY 的前缀）。
   真实环境变量可覆盖 .env 中的同名键。
+  配置不全（缺 key / 模型 / openai 包）时不会退回假数据：写一份"分析为空"报告并注明原因，
+  退出码 2。只有显式加 --fake-llm 才使用 FakeLLM（仅供链路验证）。
   用 `python nba_llm_pipeline.py --list-models` 查可用模型。
 
 输出：每场生成中文人话报告（打印 + reports\analysis_<ET日期>.md）；
@@ -67,19 +69,61 @@ class FallbackMarketProvider:
         return getattr(self.inner, name)
 
 
+class LLMConfigError(RuntimeError):
+    """LLM 配置不全/不可用。绝不退回假数据：调用方应写"分析为空"报告并说明原因。"""
+
+
+def llm_config_problems(api_key: str, model_a: str, model_b: str, prefix: str,
+                        environ: dict | None = None) -> list[str]:
+    """返回配置问题列表（空列表 = 配置完整）。
+    若某项缺失、但其它前缀下有同名变量（如 key 已换成 CMD_*，模型还留在 OPENCODE_MODEL_*），
+    会给出"改名为 XXX"的提示。"""
+    env = os.environ if environ is None else environ
+    out: list[str] = []
+    for name, val in (("API_KEY", api_key), ("MODEL_A", model_a), ("MODEL_B", model_b)):
+        if val:
+            continue
+        msg = f"缺少 {prefix}_{name}"
+        others = [f"{p}_{name}" for p in pipe._PREFIXES if p != prefix and env.get(f"{p}_{name}")]
+        if others:
+            msg += (f"（检测到 {', '.join(others)} 有值，但当前生效的前缀是 {prefix}"
+                    f"（由 {prefix}_API_KEY 决定），不会被读取；请改名为 {prefix}_{name}）")
+        out.append(msg)
+    return out
+
+
 def pick_llm(fake: bool):
-    real_ready = all([pipe.API_KEY, pipe.MODEL_A, pipe.MODEL_B])
-    if not fake and real_ready:
-        print(f"LLM: {pipe.PROVIDER_PREFIX} @ {pipe.BASE_URL} "
-              f"(A={pipe.MODEL_A}, B={pipe.MODEL_B})")
-        return pipe.LLMClient()
-    if not fake:
-        missing = [n for n, v in (("API_KEY", pipe.API_KEY), ("MODEL_A", pipe.MODEL_A),
-                                  ("MODEL_B", pipe.MODEL_B)) if not v]
-        print(f"WARNING: LLM config incomplete, missing "
-              f"{', '.join(f'{pipe.PROVIDER_PREFIX}_{m}' for m in missing)}")
-    print("LLM: FakeLLM (canned outputs -- plumbing test only, NOT real predictions)")
-    return pipe.FakeLLM()
+    """只有显式 --fake-llm 才用 FakeLLM；否则配置不全/依赖缺失一律抛 LLMConfigError。"""
+    if fake:
+        print("LLM: FakeLLM (--fake-llm: canned outputs -- plumbing test only, "
+              "NOT real predictions)")
+        return pipe.FakeLLM()
+    problems = llm_config_problems(pipe.API_KEY, pipe.MODEL_A, pipe.MODEL_B,
+                                   pipe.PROVIDER_PREFIX)
+    if problems:
+        raise LLMConfigError("LLM 配置不全：" + "；".join(problems))
+    try:
+        client = pipe.LLMClient()
+    except ImportError as e:
+        raise LLMConfigError(f"缺少依赖包 openai（{e}）：请运行 pip install openai") from None
+    except RuntimeError as e:
+        raise LLMConfigError(str(e)) from None
+    print(f"LLM: {pipe.PROVIDER_PREFIX} @ {pipe.BASE_URL} "
+          f"(A={pipe.MODEL_A}, B={pipe.MODEL_B})")
+    return client
+
+
+def write_empty_report(reason: str, now: datetime, out_dir: str = "reports") -> str:
+    """分析无法进行时写一份"分析为空"报告：不含任何预测，也不含假数据，只说明原因。
+    标题用一级 `# `，不会被 `^## ` 的场次计数（analyze_notify.ps1）误计为一场比赛。"""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"analysis_{in_et(now):%Y-%m-%d}.md")
+    with open(path, "a", encoding="utf-8-sig") as f:
+        f.write(f"# 分析为空（{in_et(now):%m-%d %H:%M} ET）\n\n"
+                f"- 状态：**未生成任何预测**，也**没有使用假数据**\n"
+                f"- 原因：{reason}\n"
+                f"- 处理：修正 .env 后重新运行 `python run_live.py`\n\n---\n\n")
+    return path
 
 
 def pick_baseline(store: Store, which: str, now: datetime, model_weight: float | None):
@@ -127,13 +171,15 @@ def main() -> None:
     with open(lock_path, "w") as f:
         f.write(str(os.getpid()))
 
+    rc = 0
     try:
-        _run(args_acc())
+        rc = _run(args_acc())
     finally:
         try:
             os.remove(lock_path)
         except OSError:
             pass
+    sys.exit(rc)
 
 
 def args_acc():
@@ -147,7 +193,7 @@ def args_acc():
                     help="ratings=独立评级基线（真实观点）；market=去水盘口占位")
     ap.add_argument("--model-weight", type=float, default=0.7,
                     help="融合时模型权重（0-1；ratings 基线的独立观点占主导。占位值，回测后拟合）")
-    ap.add_argument("--fake-llm", action="store_true", help="强制用 FakeLLM")
+    ap.add_argument("--fake-llm", action="store_true", help="显式使用 FakeLLM（仅链路验证，非真实预测）；不加则配置不全时报空")
     ap.add_argument("--fake-market", action="store_true",
                     help="盘口缺失时注入演示盘口（链路验证用）")
     ap.add_argument("--out", default="results.jsonl")
@@ -156,12 +202,20 @@ def args_acc():
     return ap.parse_args()
 
 
-def _run(args: argparse.Namespace) -> None:
-    store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
+def _run(args: argparse.Namespace) -> int:
+    """返回进程退出码：0 正常；2 = LLM 配置不全（已写"分析为空"报告，未产生任何预测）。"""
     now = datetime.now(timezone.utc)
+    # 先检查 LLM 配置：不全就直接报空并说明原因，绝不退回假数据
+    try:
+        llm = pick_llm(args.fake_llm)
+    except LLMConfigError as e:
+        path = write_empty_report(str(e), now)
+        print(f"ANALYSIS EMPTY: {e}\n  -> no predictions produced, no fake data used. "
+              f"note written to {path}")
+        return 2
+    store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
     provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
     baseline, baseline_label = pick_baseline(store, args.baseline, now, args.model_weight)
-    llm = pick_llm(args.fake_llm)
     meta = {"baseline": baseline_label, "model_weight": args.model_weight,
             "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
 
@@ -174,7 +228,7 @@ def _run(args: argparse.Namespace) -> None:
                                      status="pre")
     if not rows:
         print("no upcoming pre-game in window. run `python collector.py games` first.")
-        return
+        return 0
 
     print(f"{len(rows)} game(s) to process\n")
     for r in rows:
@@ -227,6 +281,7 @@ def _run(args: argparse.Namespace) -> None:
         n_bets = len(result.get("bets", []))
         print(f"  -> done, {n_bets} bet suggestion(s). "
               f"machine record -> {args.out}; report -> {report_path}\n")
+    return 0
 
 
 if __name__ == "__main__":
