@@ -21,13 +21,16 @@ for ($i = 1; $i -le 2; $i++) {
 $mergeLine = ($syncOut | Select-String '\+\d+').Line | Select-Object -First 1
 if (-not $mergeLine) { $mergeLine = ($syncOut.Trim() -split "`r?`n")[-1] }
 
+# ---- 1b. 刷新本地数据面板（失败不阻塞例行）----
+& cmd /c "python -m nba_data.dashboard 2>&1" | Out-Null
+
 # ---- 2. 数据自检 ----
 $statusOut = & cmd /c "python collector.py status 2>&1" | Out-String
 $lastLine = ($statusOut | Select-String 'last_collect').Line
 
 # ---- 2b. 今晚之前的战绩自动对账（比分已在库的游戏）----
 $recordLine = & cmd /c 'python -m nba_data.grading --summary-ascii' | Out-String
-if ($recordLine) { $recordLine = ($recordLine -split "`r?`n" | Select-String 'RECORD').Line }
+if ($recordLine) { $recordLine = (($recordLine -split "`r?`n" | Select-String 'RECORD').Line) -join "`n" }
 
 # ---- 3. 组装消息并弹窗 ----
 $syncNote = if ($syncOk) { "OK  云端数据已合入：$mergeLine" }
@@ -36,7 +39,7 @@ $heartNote = if ($lastLine) { "OK  $lastLine" }
              else { "unknown  没有读到心跳（首次开机属正常，30 分钟后自动出现）" }
 
 $now = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$msg = "开机例行完成（$now）`n`n① 云端同步：$syncNote`n`n② 采集自检：$heartNote`n`n③ 近期预测战绩：$recordLine`n`n④ 每晚 20:00 自动分析，报告届时会再次弹窗提醒。"
+$msg = "开机例行完成（$now）`n`n① 云端同步：$syncNote`n`n② 采集自检：$heartNote`n`n③ 近期预测战绩：$recordLine`n`n④ 每晚 20:00 自动分析，报告届时会再次弹窗提醒。`n`n⑤ 数据面板已刷新：dashboard\index.html（或双击 run_dashboard.bat 查看）"
 # 消息由包装脚本的 stdout 重定向进 logs\kickoff.log，这里不再重复写文件
 Write-Output $msg
 Show-Popup $msg "NBA 预测系统 · 开机例行"

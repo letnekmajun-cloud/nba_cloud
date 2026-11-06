@@ -18,7 +18,7 @@ $settings.DisallowStartIfOnBatteries = $false # run on battery too (laptop)
 $settings.StopIfGoingOnBatteries = $false
 Set-ScheduledTask -TaskName nba_collect -Settings $settings | Out-Null
 
-# ---- nba_analyze: daily 20:00 local, run run_live.py --hours 36 ----
+# ---- nba_analyze: daily 20:00 local, run run_live.py (window auto-set by Beijing-time rule) ----
 # StartWhenAvailable only (no WakeToRun): if the PC was asleep at 20:00 the
 # analysis runs at next wake instead of waking hardware to spend LLM money.
 schtasks /create /tn nba_analyze /tr "C:\nba_forecast\run_analyze.bat" `
@@ -36,6 +36,7 @@ Set-ScheduledTask -TaskName nba_analyze -Settings $settings2 | Out-Null
 # (schtasks /sc onlogon requires elevation; Register-ScheduledTask for the
 #  current user does not)
 $t3 = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$t3.Delay = "PT3M"   # 登录后延迟 3 分钟再跑：等网络/代理就绪再同步云端
 $a3 = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c C:\nba_forecast\run_kickoff.bat" `
     -WorkingDirectory "C:\nba_forecast"
 $settings3 = New-ScheduledTaskSettingsSet -StartWhenAvailable `

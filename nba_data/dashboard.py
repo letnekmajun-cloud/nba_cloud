@@ -1,0 +1,353 @@
+"""本地数据面板：把拉取的数据渲染成单文件 HTML（总览 + 每队档案）。
+
+用法：
+  python -m nba_data.dashboard             # 生成 dashboard\\index.html
+  python -m nba_data.dashboard --open      # 生成后用默认浏览器打开
+
+总览：数据新鲜度 / 即将开赛（含盘口）/ 最新赛果 / 预测战绩。
+每队档案：战绩与场均得分 / 攻防评级 / 近期赛果 / 未来赛程（本队视角盘口）/
+伤停名单（最新一期官方报告）/ 最新新闻。纯静态零依赖，开机例行同步后自动刷新。
+"""
+from __future__ import annotations
+
+import html
+import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+from nba_data.store import Store
+from nba_data.teams import TEAMS
+from nba_data.util import parse_iso
+
+BJ = timezone(timedelta(hours=8))
+STATUS_ORDER = {"Out": 0, "Doubtful": 1, "Questionable": 2, "Probable": 3, "Available": 4}
+
+
+def _esc(x) -> str:
+    return html.escape("" if x is None else str(x))
+
+
+def _zh(tri: str) -> str:
+    """ESPN tricode -> 中文队名；未知 tricode 原样返回。"""
+    return TEAMS.get(tri, {}).get("zh") or tri
+
+
+def _bj(iso: str | None) -> str:
+    try:
+        return parse_iso(iso).astimezone(BJ).strftime("%m-%d %H:%M") if iso else "—"
+    except (ValueError, TypeError):
+        return "—"
+
+
+def _latest_quotes(con) -> dict[str, sqlite3.Row]:
+    rows = con.execute("""SELECT q.* FROM market_quotes q
+                          JOIN (SELECT game_id, MAX(fetched_at) m FROM market_quotes
+                                GROUP BY game_id) t
+                            ON t.game_id=q.game_id AND t.m=q.fetched_at""")
+    return {r["game_id"]: r for r in rows}
+
+
+def _records(con) -> dict[str, dict]:
+    rec: dict[str, dict] = {}
+    for r in con.execute("""SELECT g.home, g.away, res.score_home sh, res.score_away sa
+                            FROM results res JOIN games g ON g.game_id=res.game_id"""):
+        for tri, pf, pa in ((r["home"], r["sh"], r["sa"]), (r["away"], r["sa"], r["sh"])):
+            d = rec.setdefault(tri, {"w": 0, "l": 0, "pf": 0.0, "pa": 0.0, "n": 0})
+            d["n"] += 1
+            d["pf"] += pf
+            d["pa"] += pa
+            if pf > pa:
+                d["w"] += 1
+            elif pa > pf:
+                d["l"] += 1
+    return rec
+
+
+def _team_games(con):
+    """每队的 (已赛, 未赛) 列表，按开赛时间排序。"""
+    rows = con.execute("""SELECT g.game_id, g.tipoff_utc, g.home, g.away,
+                                 res.score_home sh, res.score_away sa
+                          FROM games g LEFT JOIN results res ON res.game_id=g.game_id
+                          ORDER BY g.tipoff_utc""").fetchall()
+    played: dict[str, list] = {}
+    upcoming: dict[str, list] = {}
+    for r in rows:
+        bucket = played if r["sh"] is not None else upcoming
+        for tri in (r["home"], r["away"]):
+            bucket.setdefault(tri, []).append(r)
+    return played, upcoming
+
+
+def _latest_injuries(con) -> dict[str, list]:
+    row = con.execute("SELECT MAX(report_ts) FROM injury_reports").fetchone()
+    if not row or not row[0]:
+        return {}
+    out: dict[str, list] = {}
+    for r in con.execute("SELECT team, player, status, reason FROM injury_reports "
+                         "WHERE report_ts=?", (row[0],)):
+        out.setdefault(r["team"], []).append(r)
+    for lst in out.values():
+        lst.sort(key=lambda x: STATUS_ORDER.get(x["status"] or "", 9))
+    return out
+
+
+def _latest_news(con, per_team: int = 6) -> dict[str, list]:
+    out: dict[str, list] = {}
+    for r in con.execute("""SELECT team, published_at, tier, title, link, source
+                            FROM news_items ORDER BY published_at DESC"""):
+        if r["team"]:
+            lst = out.setdefault(r["team"], [])
+            if len(lst) < per_team:
+                lst.append(r)
+    return out
+
+
+def _ratings(store):
+    try:
+        from nba_data.ratings import PowerRatingsBaseline
+        return PowerRatingsBaseline(store)._fit(datetime.now(timezone.utc))
+    except Exception:
+        return None
+
+
+def _strategy_lines(analysis_path: str | None) -> list[str]:
+    try:
+        from nba_data import grading
+        con = grading.analysis_db(analysis_path) if analysis_path else grading.analysis_db()
+        lines = []
+        for strat, label in (("value", "价值注(正期望)"), ("flat_fav", "热门平注(跟胜率)")):
+            t = grading._totals(con, strat)
+            if t["n"]:
+                lines.append(f"{label}：{t['w']}胜{t['l']}负{t['p']}走 ｜ "
+                             f"盈亏 {t['units']:+.2f} ｜ ROI {t['roi'] * 100:+.1f}%")
+        con.close()
+        return lines or ["暂无已结算注单"]
+    except Exception as e:                       # 面板不因战绩库缺失而失败
+        return [f"战绩读取失败：{type(e).__name__} {e}"]
+
+
+_CSS = """
+*{box-sizing:border-box} body{margin:0;background:#0e1320;color:#dfe6f2;
+ font-family:'Segoe UI',system-ui,'Microsoft YaHei',sans-serif;font-size:14px}
+a{color:#7fb3ff;text-decoration:none} a:hover{text-decoration:underline}
+header{padding:14px 20px;background:#141b2e;border-bottom:1px solid #26314d}
+h1{font-size:18px;margin:0 0 6px} .muted{color:#8b96ad;font-size:12px}
+nav{position:sticky;top:0;padding:8px 16px;background:#141b2ee6;backdrop-filter:blur(4px);
+ border-bottom:1px solid #26314d;z-index:9}
+nav a{display:inline-block;margin:2px 4px;padding:2px 8px;border-radius:10px;
+ background:#1d2740;font-size:12px}
+main{padding:14px 20px;max-width:1180px;margin:0 auto}
+section{margin-bottom:26px} h2{font-size:16px;border-left:3px solid #4f7dd9;
+ padding-left:8px;margin:18px 0 10px}
+table{border-collapse:collapse;width:100%;margin:6px 0} th,td{padding:5px 8px;
+ text-align:left;border-bottom:1px solid #212b45;font-size:13px}
+th{color:#8b96ad;font-weight:600;white-space:nowrap}
+.chip{display:inline-block;margin:2px 6px 2px 0;padding:3px 10px;border-radius:12px;
+ background:#1d2740;font-size:12px}
+.card{background:#141b2e;border:1px solid #26314d;border-radius:10px;padding:12px 14px;
+ margin-bottom:14px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.team h2{margin-top:0} .tag{color:#8b96ad;font-weight:400;font-size:12px}
+.st-out{color:#ff7a7a;font-weight:600}.st-doubtful{color:#ffb36b;font-weight:600}
+.st-questionable{color:#ffd76b}.st-probable{color:#9fe08a}.st-available{color:#6ba7ff}
+.win{color:#6fe08a}.loss{color:#ff7a7a} .num{font-variant-numeric:tabular-nums}
+"""
+
+
+def _status_html(status: str | None) -> str:
+    s = status or "Unknown"
+    return f'<span class="st-{s.lower()}">{_esc(s)}</span>'
+
+
+def _game_line(quote, home_tri: str, view_tri: str) -> str:
+    """某场比赛在该队视角下的盘口文案（让分/总分/独赢赔率）。"""
+    if quote is None:
+        return '<span class="tag">暂无盘口</span>'
+    sl = quote["spread_line"]
+    home_view = view_tri == home_tri
+    spread = sl if home_view else (-sl if sl is not None else None)
+    odds = quote["home_odds"] if home_view else quote["away_odds"]
+    total = quote["total_line"]
+    parts = []
+    if spread is not None:
+        parts.append(f"让 {spread:+g}")
+    if total is not None:
+        parts.append(f"总 {total:g}")
+    if odds:
+        parts.append(f"赔 {odds:g}")
+    return _esc(" ｜ ".join(parts)) or "—"
+
+
+def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
+           analysis_path: str | None = None) -> str:
+    store = Store(db, readonly=True)
+    con = store.con
+    con.row_factory = sqlite3.Row
+    now = datetime.now(timezone.utc)
+
+    teams = {r["tricode"]: r for r in con.execute("SELECT * FROM teams")}
+    quotes = _latest_quotes(con)
+    rec = _records(con)
+    played, upcoming = _team_games(con)
+    inj_by_full = _latest_injuries(con)
+    full_to_tri = {r["full_name"]: t for t, r in teams.items()}
+    news = _latest_news(con)
+    fit = _ratings(store)
+
+    def meta_val(key: str):
+        r = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return r[0] if r else None
+
+    mk_ts = con.execute("SELECT MAX(fetched_at) FROM market_quotes").fetchone()[0]
+    inj_ts = con.execute("SELECT MAX(report_ts) FROM injury_reports").fetchone()[0]
+    n_news = con.execute("SELECT COUNT(*) FROM news_items").fetchone()[0]
+    n_results = con.execute("SELECT COUNT(*) FROM results").fetchone()[0]
+
+    # ---- 总览 ----
+    chips = "".join(f'<span class="chip">{_esc(k)}：{_esc(v)}</span>' for k, v in [
+        ("上次采集", _bj(meta_val("last_collect")) + " BJ"),
+        ("盘口更新", _bj(mk_ts) + " BJ"),
+        ("伤停报告", _bj(inj_ts) + " BJ"),
+        ("新闻条数", n_news),
+        ("已入库赛果", n_results),
+    ])
+    slate_rows = []
+    for g in con.execute("""SELECT game_id, tipoff_utc, home, away FROM games
+                            WHERE status='pre' ORDER BY tipoff_utc LIMIT 15"""):
+        q = quotes.get(g["game_id"])
+        qtxt = _esc("让 %(s)+g / 总 %(t)g" % {"s": q["spread_line"], "t": q["total_line"]}
+                    if q and q["spread_line"] is not None else "—")
+        odds = (f'{q["away_odds"]:g}/{q["home_odds"]:g}' if q and q["home_odds"]
+                else "—")  # 客/主
+        slate_rows.append(f"<tr><td class='num'>{_bj(g['tipoff_utc'])}</td>"
+                          f"<td>{_esc(_zh(g['away']))} @ <b>{_esc(_zh(g['home']))}</b></td>"
+                          f"<td class='num'>{qtxt}</td><td class='num'>{odds}</td></tr>")
+    res_rows = []
+    for r in con.execute("""SELECT g.home, g.away, res.score_home sh, res.score_away sa,
+                                   g.tipoff_utc FROM results res
+                            JOIN games g ON g.game_id=res.game_id
+                            ORDER BY g.tipoff_utc DESC LIMIT 12"""):
+        win_tri = r["home"] if r["sh"] > r["sa"] else r["away"]
+        home_txt = (f"<b>{_esc(_zh(r['home']))}</b>" if win_tri == r["home"]
+                    else _esc(_zh(r["home"])))
+        away_txt = (f"<b>{_esc(_zh(r['away']))}</b>" if win_tri == r["away"]
+                    else _esc(_zh(r["away"])))
+        res_rows.append(f"<tr><td class='num'>{_bj(r['tipoff_utc'])}</td>"
+                        f"<td>{away_txt} @ {home_txt}</td>"
+                        f"<td class='num'>{r['sa']:g} - {r['sh']:g}</td></tr>")
+    strat_html = "".join(f"<div>{_esc(l)}</div>" for l in _strategy_lines(analysis_path))
+
+    overview = f"""
+<section id="overview">
+<h2>数据新鲜度</h2><div>{chips}</div>
+<div class="grid">
+<div class="card"><h2>即将开赛（未来 15 场，客/主赔率）</h2>
+<table><tr><th>开赛(北京)</th><th>对阵</th><th>让分/总分</th><th>赔率</th></tr>
+{''.join(slate_rows) or '<tr><td colspan=4>暂无</td></tr>'}</table></div>
+<div class="card"><h2>最新赛果</h2>
+<table><tr><th>开赛(北京)</th><th>对阵</th><th>比分(客-主)</th></tr>
+{''.join(res_rows) or '<tr><td colspan=3>暂无</td></tr>'}</table></div>
+</div>
+<div class="card"><h2>预测战绩（bet_ledger 双账本）</h2>{strat_html}</div>
+</section>"""
+
+    # ---- 每队档案 ----
+    nav = "".join(f'<a href="#t-{_esc(t)}">{_esc(t)}</a>' for t in sorted(teams))
+    sections = []
+    for tri in sorted(teams):
+        full = teams[tri]["full_name"] or tri
+        r = rec.get(tri, {"w": 0, "l": 0, "pf": 0.0, "pa": 0.0, "n": 0})
+        ppm = (f"场均 {r['pf'] / r['n']:.1f} 得 / {r['pa'] / r['n']:.1f} 失"
+               if r["n"] else "尚未开赛")
+        rating = ""
+        if fit and tri in fit.get("att", {}):
+            rating = (f'<span class="chip">攻 {fit["att"][tri]:g} / 防 {fit["dfn"][tri]:g}'
+                      f'（{fit["ng"][tri]} 场）</span>')
+
+        played_rows = []
+        for g in reversed(played.get(tri, [])[-6:]):
+            home = g["home"] == tri
+            opp = g["away"] if home else g["home"]
+            my, opp_s = (g["sh"], g["sa"]) if home else (g["sa"], g["sh"])
+            cls = "win" if my > opp_s else "loss"
+            mark = "胜" if my > opp_s else "负"
+            venue = "主" if home else "客"
+            played_rows.append(f"<tr><td class='num'>{_bj(g['tipoff_utc'])}</td>"
+                               f"<td>{venue} vs {_esc(_zh(opp))}</td>"
+                               f"<td class='num'>{my:g}-{opp_s:g}</td>"
+                               f"<td class='{cls}'>{mark}</td></tr>")
+        up_rows = []
+        for g in upcoming.get(tri, [])[:5]:
+            home = g["home"] == tri
+            opp = g["away"] if home else g["home"]
+            venue = "主" if home else "客"
+            up_rows.append(f"<tr><td class='num'>{_bj(g['tipoff_utc'])}</td>"
+                           f"<td>{venue} vs {_esc(_zh(opp))}</td>"
+                           f"<td class='num'>{_game_line(quotes.get(g['game_id']), g['home'], tri)}</td></tr>")
+        inj = inj_by_full.get(full, [])
+        inj_rows = "".join(
+            f"<tr><td>{_status_html(x['status'])}</td><td>{_esc(x['player'])}</td>"
+            f"<td class='tag'>{_esc(x['reason'] or '')}</td></tr>"
+            for x in inj[:15]) or "<tr><td colspan=3 class='tag'>最新报告无伤停</td></tr>"
+        news_rows = []
+        for n in news.get(tri, []):
+            title = (n["title"] or "").strip() or "(无标题)"
+            link = f'<a href="{_esc(n["link"])}" target="_blank" rel="noopener">{_esc(title)}</a>' \
+                if n["link"] else _esc(title)
+            news_rows.append(f"<tr><td class='num tag'>{_bj(n['published_at'])}</td>"
+                             f"<td><span class='tag'>[{_esc(n['tier'] or 'T?')}]</span> {link}</td></tr>")
+        sections.append(f"""
+<section id="t-{_esc(tri)}" class="team card">
+<h2>{_esc(_zh(tri))}（{_esc(tri)}）<span class="tag"> {_esc(full)} ｜ {r['w']}胜{r['l']}负 ｜ {ppm}</span></h2>
+<div>{rating}</div>
+<div class="grid">
+<div><h2>近期赛果</h2><table><tr><th>开赛(北京)</th><th>对阵</th><th>比分</th><th></th></tr>
+{''.join(played_rows) or '<tr><td colspan=4 class=tag>暂无</td></tr>'}</table></div>
+<div><h2>未来赛程（本队视角盘口）</h2><table><tr><th>开赛(北京)</th><th>对阵</th><th>盘口</th></tr>
+{''.join(up_rows) or '<tr><td colspan=3 class=tag>暂无</td></tr>'}</table></div>
+<div><h2>伤停名单（最新官方报告 {_bj(inj_ts)} BJ）</h2>
+<table><tr><th>状态</th><th>球员</th><th>原因</th></tr>{inj_rows}</table></div>
+<div><h2>最新新闻</h2><table>{''.join(news_rows) or '<tr><td class=tag>暂无</td></tr>'}</table></div>
+</div></section>""")
+
+    page = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NBA 数据面板</title><style>{_CSS}</style>
+<header><h1>NBA 预测系统 · 数据面板</h1>
+<div class="muted">生成于 {utc_iso_bj(now)}（北京时间）｜ 数据截至上次采集 ｜
+刷新：双击 run_dashboard.bat 或等下次开机例行</div></header>
+<nav><a href="#overview">总览</a>{nav}</nav>
+<main>{overview}{''.join(sections)}
+<p class="muted">来源：nba.sqlite（ESPN 采集 + 云端 data 分支合并）与 analysis.sqlite（预测账本）。
+盘口为主队视角，档案中已换算为该队视角。</p></main></html>"""
+
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "index.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+    return path
+
+
+def utc_iso_bj(dt: datetime) -> str:
+    """供标题用的本地（北京）时间文本。"""
+    return dt.astimezone(BJ).strftime("%Y-%m-%d %H:%M")
+
+
+def main() -> None:
+    import argparse
+    import webbrowser
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
+    ap.add_argument("--out", default="dashboard")
+    ap.add_argument("--open", action="store_true", help="生成后用默认浏览器打开")
+    args = ap.parse_args()
+    path = os.path.abspath(render(args.db, args.out))
+    print(f"dashboard -> {path}")
+    if args.open:
+        webbrowser.open("file:///" + path.replace(os.sep, "/"))
+
+
+if __name__ == "__main__":
+    main()

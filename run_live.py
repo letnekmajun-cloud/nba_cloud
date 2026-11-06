@@ -4,6 +4,11 @@
   python run_live.py --hours 18 --fake-llm    # 不调 LLM API（FakeLLM），验证数据链路
   python run_live.py --hours 18               # 真实 LLM（需环境变量，见下）
   python run_live.py --game-id 401909922      # 指定一场
+  python run_live.py --hours 18 --no-save     # 试运行：只看分析，不写机器档/账本/报告文件
+
+分析窗口（北京时间硬规则，手动/定时一视同仁）：13:00-23:59 运行 → 未来 24 小时内
+开赛的比赛；0:00-12:59 运行 → 仅当天北京时间 14:00 前开赛的比赛；上限 36 小时硬顶。
+--game-id 指定单场同样先按当前时间算窗口，开赛在窗口外直接拒绝；--hours 只能收窄。
 
 真实 LLM 的配置写在项目根目录 .env（零依赖加载，见 nba_data/dotenv.py）：
   LLM_API_KEY / LLM_BASE_URL（默认 Command Code: https://api.commandcode.ai/provider/v1）
@@ -46,6 +51,21 @@ from nba_data.util import in_et, parse_iso, utc_iso
 # 仅在 --fake-market 时注入的演示盘口（数据链路验证用，非真实行情）
 FAKE_MARKET = {"open_spread_line": -5.5, "spread_line": -4.5, "open_total": 226.5,
                "total_line": 227.5, "home_odds": 1.62, "away_odds": 2.35}
+
+BJ = timezone(timedelta(hours=8))   # 北京时间（UTC+8，无夏令时）
+
+
+def analysis_window_end(now: datetime) -> datetime:
+    """分析窗口上限（北京时间硬规则）：
+    13:00-23:59 运行 → 未来 24 小时内的比赛；
+    0:00-12:59 运行 → 仅当天北京时间 14:00 前开赛的比赛；
+    任何情况不超过 36 小时。"""
+    bj_now = now.astimezone(BJ)
+    if bj_now.hour >= 13:
+        end = now + timedelta(hours=24)
+    else:
+        end = bj_now.replace(hour=14, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    return min(end, now + timedelta(hours=36))
 
 
 class FallbackMarketProvider:
@@ -186,8 +206,9 @@ def args_acc():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
-    ap.add_argument("--hours", type=float, default=24,
-                    help="处理未来 N 小时内开赛的 pre 状态比赛")
+    ap.add_argument("--hours", type=float, default=None,
+                    help="可选：把分析窗口进一步收窄到未来 N 小时"
+                         "（默认按北京时间规则自动定：13-23 点→24h，0-12 点→当天 14:00 前）")
     ap.add_argument("--game-id", help="只处理指定 ESPN event id")
     ap.add_argument("--baseline", choices=["ratings", "market"], default="ratings",
                     help="ratings=独立评级基线（真实观点）；market=去水盘口占位")
@@ -196,6 +217,8 @@ def args_acc():
     ap.add_argument("--fake-llm", action="store_true", help="显式使用 FakeLLM（仅链路验证，非真实预测）；不加则配置不全时报空")
     ap.add_argument("--fake-market", action="store_true",
                     help="盘口缺失时注入演示盘口（链路验证用）")
+    ap.add_argument("--no-save", action="store_true",
+                    help="试运行：只打印分析结果，不写 results.jsonl / 预测库 / 报告文件")
     ap.add_argument("--out", default="results.jsonl")
     ap.add_argument("--json", action="store_true",
                     help="同时打印机器 JSON（默认只输出人类可读报告，机器档照常写 results.jsonl）")
@@ -219,18 +242,32 @@ def _run(args: argparse.Namespace) -> int:
     meta = {"baseline": baseline_label, "model_weight": args.model_weight,
             "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
 
+    window_end = analysis_window_end(now)
+    if args.hours is not None:          # --hours 只能收窄，不能越过规则上限
+        window_end = min(window_end, now + timedelta(hours=args.hours))
     if args.game_id:
         r = store.game_by_id(args.game_id)
         rows = [r] if r else []
+        if rows:
+            tip = parse_iso(rows[0]["tipoff_utc"])
+            if not (now - timedelta(hours=1) <= tip <= window_end):
+                print(f"game {args.game_id} 开赛 {in_et(tip):%m-%d %H:%M} ET"
+                      f"（北京 {tip.astimezone(BJ):%m-%d %H:%M}）在分析窗口之外"
+                      f"（窗口上限 北京 {window_end.astimezone(BJ):%m-%d %H:%M}）；"
+                      f"手动指定场次同样遵守北京时间窗口规则，不分析。")
+                return 1
     else:
         rows = store.games_in_window(utc_iso(now - timedelta(hours=1)),
-                                     utc_iso(now + timedelta(hours=args.hours)),
+                                     utc_iso(window_end),
                                      status="pre")
     if not rows:
         print("no upcoming pre-game in window. run `python collector.py games` first.")
         return 0
 
-    print(f"{len(rows)} game(s) to process\n")
+    scope = f"window -> BJ {window_end.astimezone(BJ):%m-%d %H:%M}"
+    if args.game_id:
+        scope = f"single game (--game-id), {scope}"
+    print(f"{len(rows)} game(s) to process ({scope})\n")
     for r in rows:
         game = pipe.Game(game_id=r["game_id"], home=r["home"], away=r["away"],
                          tipoff=parse_iso(r["tipoff_utc"]))
@@ -259,28 +296,32 @@ def _run(args: argparse.Namespace) -> int:
         except Exception as e:
             print(f"  -> FAILED: {type(e).__name__} {e}\n")
             continue
-        with open(args.out, "a", encoding="utf-8") as f:
-            f.write(json.dumps(result, ensure_ascii=False) + "\n")
-        # 机器档同时入 analysis 库（自动对账的预测源）
-        from nba_data.grading import record_prediction
-        record_prediction(game.game_id, utc_iso(now), json.dumps(result, ensure_ascii=False))
+        if not args.no_save:
+            with open(args.out, "a", encoding="utf-8") as f:
+                f.write(json.dumps(result, ensure_ascii=False) + "\n")
+            # 机器档同时入 analysis 库（自动对账的预测源）
+            from nba_data.grading import record_prediction
+            record_prediction(game.game_id, utc_iso(now), json.dumps(result, ensure_ascii=False))
         # 人类可读报告：打印 + 追加到 reports/分析_<ET日期>.md
         try:
             report = render_game_report(result, mk, game, meta)
         except Exception as e:
             report = f"(report generation failed: {type(e).__name__} {e})"
             print(report)
-        report_dir = os.path.join("reports")
-        os.makedirs(report_dir, exist_ok=True)
-        report_path = os.path.join(report_dir, f"analysis_{in_et(now):%Y-%m-%d}.md")
-        with open(report_path, "a", encoding="utf-8-sig") as f:
-            f.write(report + "\n---\n\n")
+        report_path = None
+        if not args.no_save:
+            report_dir = os.path.join("reports")
+            os.makedirs(report_dir, exist_ok=True)
+            report_path = os.path.join(report_dir, f"analysis_{in_et(now):%Y-%m-%d}.md")
+            with open(report_path, "a", encoding="utf-8-sig") as f:
+                f.write(report + "\n---\n\n")
         print(report)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         n_bets = len(result.get("bets", []))
-        print(f"  -> done, {n_bets} bet suggestion(s). "
-              f"machine record -> {args.out}; report -> {report_path}\n")
+        dest = (f"machine record -> {args.out}; report -> {report_path}" if report_path
+                else "NO-SAVE preview: nothing written (no jsonl / ledger / report)")
+        print(f"  -> done, {n_bets} bet suggestion(s). {dest}\n")
     return 0
 
 

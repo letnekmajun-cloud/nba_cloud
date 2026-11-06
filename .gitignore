@@ -20,3 +20,4 @@ analysis.sqlite-shm
 ledger.csv
 reports/
 run_live.lock
+dashboard/

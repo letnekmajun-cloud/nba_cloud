@@ -9,13 +9,14 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
 
 import nba_llm_pipeline as pipe  # noqa: E402
 import run_live  # noqa: E402
+from nba_data import grading  # noqa: E402
 from nba_data.store import Store  # noqa: E402
 
 
@@ -35,6 +36,26 @@ class TestConfigProblems(unittest.TestCase):
         self.assertIn("OPENCODE_MODEL_A", out[0])
         self.assertIn("请改名为 CMD_MODEL_A", out[0])
         self.assertIn("请改名为 CMD_MODEL_B", out[1])
+
+
+class TestAnalysisWindow(unittest.TestCase):
+    def test_afternoon_run_covers_next_24h(self):
+        now = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)      # 北京 20:00
+        self.assertEqual(run_live.analysis_window_end(now), now + timedelta(hours=24))
+
+    def test_morning_run_stops_at_today_1400_beijing(self):
+        now = datetime(2026, 11, 6, 0, 0, tzinfo=timezone.utc)       # 北京 08:00
+        end = run_live.analysis_window_end(now)
+        self.assertEqual(end, datetime(2026, 11, 6, 6, 0, tzinfo=timezone.utc))  # 北京 14:00
+
+    def test_just_before_1300_boundary(self):
+        now = datetime(2026, 11, 6, 4, 59, tzinfo=timezone.utc)      # 北京 12:59 → 仅剩 61 分钟
+        end = run_live.analysis_window_end(now)
+        self.assertEqual(end, datetime(2026, 11, 6, 6, 0, tzinfo=timezone.utc))
+
+    def test_hard_cap_36h(self):
+        now = datetime(2026, 11, 6, 5, 0, tzinfo=timezone.utc)       # 北京 13:00 → +24h，低于 36h 顶
+        self.assertLessEqual(run_live.analysis_window_end(now), now + timedelta(hours=36))
 
 
 class TestPickLlm(unittest.TestCase):
@@ -69,7 +90,8 @@ class TestRunReportsEmpty(unittest.TestCase):
         Store(self.db).close()
         self.args = argparse.Namespace(
             db=self.db, hours=24, game_id=None, baseline="market", model_weight=0.7,
-            fake_llm=False, fake_market=False, out="results.jsonl", json=False)
+            fake_llm=False, fake_market=False, no_save=False, out="results.jsonl",
+            json=False)
 
     def tearDown(self):
         os.chdir(self.cwd)
@@ -117,6 +139,54 @@ class TestRunReportsEmpty(unittest.TestCase):
         with mock.patch.object(run_live, "pick_llm", return_value=pipe.FakeLLM()):
             self.assertEqual(self._run(), 0)
         self.assertFalse(os.path.exists("reports"))
+
+    def _pre_game_with_quote(self, hours_ahead: float = 0.5):
+        # 每次运行用唯一 game_id：预测库跨测试共享（grading 在 import 时绑定路径），
+        # 唯一 id 保证计数断言可重复。开赛默认 +30 分钟：任何时段运行都在窗口内
+        #（窗口上限最紧的情形是北京 12:59 运行 → 当天 14:00，也有 61 分钟余量）
+        self.gid = f"g{datetime.now(timezone.utc).strftime('%H%M%S%f')}"
+        s = Store(self.db)
+        t = datetime.now(timezone.utc).replace(microsecond=0)
+        s.upsert_game(self.gid, (t + timedelta(hours=hours_ahead)).isoformat(), "BOS", "NYK",
+                      None, None, "pre", None)
+        s.add_market_quote(self.gid, "draftkings", t.isoformat(), spread_line=-4.5,
+                           total_line=215.5, home_odds=1.5, away_odds=2.6)
+        s.close()
+        self.args.game_id = self.gid
+
+    def _pred_count(self) -> int:
+        con = grading.analysis_db()
+        n = con.execute("SELECT COUNT(*) FROM predictions WHERE game_id=?",
+                        (self.gid,)).fetchone()[0]
+        con.close()
+        return n
+
+    def test_no_save_writes_nothing(self):
+        # --no-save 试运行：有比赛、有盘口、分析成功，但不写任何文件/账本
+        self._pre_game_with_quote()
+        self.args.no_save = True
+        with mock.patch.object(run_live, "pick_llm", return_value=pipe.FakeLLM()):
+            self.assertEqual(self._run(), 0)
+        self.assertFalse(os.path.exists("results.jsonl"))
+        self.assertFalse(os.path.exists("reports"))
+        self.assertEqual(self._pred_count(), 0)
+
+    def test_default_run_saves_machine_record_and_report(self):
+        self._pre_game_with_quote()
+        with mock.patch.object(run_live, "pick_llm", return_value=pipe.FakeLLM()):
+            self.assertEqual(self._run(), 0)
+        self.assertTrue(os.path.exists("results.jsonl"))
+        self.assertEqual(len(os.listdir("reports")), 1)
+        self.assertEqual(self._pred_count(), 1)
+
+    def test_game_id_outside_window_is_refused(self):
+        # 手动指定单场同样遵守北京时间窗口规则：窗口外的比赛直接拒绝，不产生任何分析
+        self._pre_game_with_quote(hours_ahead=40)
+        with mock.patch.object(run_live, "pick_llm", return_value=pipe.FakeLLM()):
+            self.assertEqual(self._run(), 1)
+        self.assertFalse(os.path.exists("results.jsonl"))
+        self.assertFalse(os.path.exists("reports"))
+        self.assertEqual(self._pred_count(), 0)
 
 
 if __name__ == "__main__":

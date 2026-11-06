@@ -8,7 +8,7 @@ Add-Type -AssemblyName PresentationFramework
 
 # ---- 1. 跑分析：开一个带标题的实时控制台窗口滚动显示明细（process visible）----
 $py = "C:\Users\cn1st\AppData\Local\Programs\Python\Python314\python.exe"
-$inner = "/c chcp 65001 >nul && title NBA 自动分析 && `"$py`" run_live.py --hours 36"
+$inner = "/c chcp 65001 >nul && title NBA 自动分析 && `"$py`" run_live.py"
 Start-Process -FilePath "cmd.exe" -ArgumentList $inner `
     -WorkingDirectory "C:\nba_forecast" -WindowStyle Normal -Wait | Out-Null
 

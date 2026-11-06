@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 
-from .teams import TEAMS
+from .teams import ESPN_TC_ALIAS, TEAMS
 from .util import american_to_decimal, http_get
 
 BASE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
@@ -67,7 +67,8 @@ def parse_games(events: list[dict]) -> list[dict]:
             espn_ids: dict[str, int] = {}
             scores: dict[str, float | None] = {}
             for comp in c.get("competitors", []):
-                tc = comp["team"]["abbreviation"]
+                tc = ESPN_TC_ALIAS.get(comp["team"]["abbreviation"],
+                                       comp["team"]["abbreviation"])
                 espn_ids[tc] = int(comp["team"]["id"])
                 scores[tc] = _score(comp)
                 if comp.get("homeAway") == "home":

@@ -8,6 +8,8 @@
 - 大小：总分与线比较；==0 走盘
 - 盈亏：stake = Kelly 仓位（占 1 单位本金比例）；赢 = stake×(odds-1)，输 = -stake，走盘 = 0
 - spread/total 的盘口线按「分析时刻 as_of」的报价取，绝不重算（点时诚实性）
+- 双账本：strategy='value' 按正期望 Kelly 下注；strategy='flat_fav' 对照组同场
+  另记一笔「按模型胜率押热门」的固定平注（FLAT_STAKE），战绩分开结算对比两种思路
 """
 from __future__ import annotations
 
@@ -33,7 +35,8 @@ CREATE TABLE IF NOT EXISTS bet_ledger(
   game_id TEXT NOT NULL, as_of TEXT NOT NULL, market TEXT, pick TEXT,
   odds REAL, stake REAL, outcome TEXT, profit REAL,
   score_home REAL, score_away REAL, graded_at TEXT, mode TEXT,
-  PRIMARY KEY(game_id, as_of, market, pick));
+  strategy TEXT NOT NULL DEFAULT 'value',
+  PRIMARY KEY(game_id, as_of, market, pick, strategy));
 """
 
 
@@ -46,6 +49,24 @@ def analysis_db(path: str = ANALYSIS_DB) -> sqlite3.Connection:
     cols = [r[1] for r in con.execute("PRAGMA table_info(bet_ledger)")]
     if "mode" not in cols:
         con.execute("ALTER TABLE bet_ledger ADD COLUMN mode TEXT")
+        con.commit()
+    if "strategy" not in cols:
+        # 重建：strategy 进入主键；老库里同场同市场同方向的重复注只保留最早一次
+        con.executescript("""
+            ALTER TABLE bet_ledger RENAME TO bet_ledger_old;
+            CREATE TABLE bet_ledger(
+              game_id TEXT NOT NULL, as_of TEXT NOT NULL, market TEXT, pick TEXT,
+              odds REAL, stake REAL, outcome TEXT, profit REAL,
+              score_home REAL, score_away REAL, graded_at TEXT, mode TEXT,
+              strategy TEXT NOT NULL DEFAULT 'value',
+              PRIMARY KEY(game_id, as_of, market, pick, strategy));
+            INSERT INTO bet_ledger
+            SELECT o.*, 'value' FROM bet_ledger_old o
+            WHERE o.as_of = (SELECT MIN(o2.as_of) FROM bet_ledger_old o2
+                             WHERE o2.game_id=o.game_id AND o2.market=o.market
+                               AND o2.pick=o.pick);
+            DROP TABLE bet_ledger_old;
+        """)
         con.commit()
     return con
 
@@ -87,6 +108,9 @@ def _profit(stake: float, odds: float, outcome: str) -> float:
     if outcome == "win":
         return round(stake * (odds - 1), 4)
     return round(-stake, 4)
+
+
+FLAT_STAKE = 0.01   # 对照组（flat_fav）每注固定平注：1% 本金
 
 
 def grade_pending(store) -> int:
@@ -131,7 +155,8 @@ def grade_pending(store) -> int:
             try:
                 # 同一场同一盘口同一方向只记第一次分析：重复运行 run_live 会产生多个 as_of，
                 # 不去重会把同一注重复计入注数与盈亏，ROI 被放大
-                if con.execute("SELECT 1 FROM bet_ledger WHERE game_id=? AND market=? AND pick=?",
+                if con.execute("SELECT 1 FROM bet_ledger WHERE game_id=? AND market=? AND pick=? "
+                               "AND strategy='value'",
                                (p["game_id"], b["market"], b["pick"])).fetchone():
                     continue
                 sl, tl = mk.get("spread_line"), mk.get("total_line")
@@ -154,54 +179,81 @@ def grade_pending(store) -> int:
                 graded += cur.rowcount
             except (KeyError, ValueError):
                 continue
+
+        # 对照策略：不管价值注押哪边，同场另记一笔「按模型胜率押热门」的固定平注
+        # （flat_fav），与价值注并行结算，用战绩对比「跟赢面」与「跟赔率差」两种思路
+        try:
+            hp = (r.get("prediction") or {}).get("home_win_prob")
+            if hp is not None:
+                fav_pick = "home" if float(hp) >= 0.5 else "away"
+                fav_odds = mk.get("home_odds" if fav_pick == "home" else "away_odds")
+                if fav_odds and not con.execute(
+                        "SELECT 1 FROM bet_ledger WHERE game_id=? AND market='moneyline' "
+                        "AND pick=? AND strategy='flat_fav'",
+                        (p["game_id"], fav_pick)).fetchone():
+                    o = _outcome("moneyline", fav_pick, sh, sa, 0.0, 0.0)
+                    cur = con.execute(
+                        "INSERT OR IGNORE INTO bet_ledger(game_id, as_of, market, pick, "
+                        "odds, stake, outcome, profit, score_home, score_away, graded_at, "
+                        "mode, strategy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (p["game_id"], p["as_of"], "moneyline", fav_pick,
+                         float(fav_odds), FLAT_STAKE, o,
+                         _profit(FLAT_STAKE, float(fav_odds), o),
+                         sh, sa, utc_iso(datetime.now(UTC)), mode, "flat_fav"))
+                    graded += cur.rowcount
+        except (KeyError, ValueError, TypeError):
+            continue                            # 对照注数据不完整：跳过，不影响主账本
     con.commit()
     con.close()
     return graded
 
 
-def _totals(con) -> dict:
+def _totals(con, strategy: str = "value") -> dict:
     row = con.execute("""SELECT COUNT(*) n,
          COALESCE(SUM(CASE WHEN outcome='win' THEN 1 ELSE 0 END), 0) w,
          COALESCE(SUM(CASE WHEN outcome='loss' THEN 1 ELSE 0 END), 0) l,
          COALESCE(SUM(CASE WHEN outcome='push' THEN 1 ELSE 0 END), 0) p,
          ROUND(COALESCE(SUM(profit), 0), 3) units,
          ROUND(COALESCE(SUM(stake), 0), 3) risked
-         FROM bet_ledger""").fetchone()
+         FROM bet_ledger WHERE strategy=?""", (strategy,)).fetchone()
     roi = round(row["units"] / row["risked"], 4) if row["risked"] else 0.0
     return dict(row) | {"roi": roi}
 
 
 def summary_text(store=None) -> str:
-    """人类可读战绩（中文）。"""
+    """人类可读战绩（中文），两个策略账本各一行。"""
     con = analysis_db()
-    t = _totals(con)
+    lines = []
+    for strat, label in (("value", "价值注(正期望)"), ("flat_fav", "热门平注(跟胜率)")):
+        t = _totals(con, strat)
+        if t["n"] == 0:
+            lines.append(f"战绩[{label}]：暂无已完成对账的注")
+        else:
+            lines.append(f"战绩[{label}]：{t['w']}胜 {t['l']}负 {t['p']}走（共 {t['n']} 注）｜"
+                         f"盈亏 {t['units']:+.2f} 单位｜有效风险 {t['risked']:.2f}｜"
+                         f"ROI {t['roi'] * 100:+.1f}%")
     con.close()
-    line = (f"战绩：{t['w']}胜 {t['l']}负 {t['p']}走（共 {t['n']} 注）｜"
-            f"盈亏 {t['units']:+.2f} 单位｜有效风险 {t['risked']:.2f}｜"
-            f"ROI {t['roi'] * 100:+.1f}%")
-    if t["n"] == 0:
-        return "战绩：暂无已完成对账的注（等比赛结束后自动结算）"
-    return line
+    return "\n".join(lines)
 
 
 def summary_ascii(store=None) -> str:
-    """给 ps1 弹窗用的 ASCII 单行（避免中文经 cmd 重定向变码）。"""
+    """给 ps1 弹窗用的 ASCII 战绩（避免中文经 cmd 重定向变码），两个策略各一行。"""
     con = analysis_db()
-    t = _totals(con)
+    lines = []
+    for strat in ("value", "flat_fav"):
+        t = _totals(con, strat)
+        lines.append(f"RECORD[{strat}] W{t['w']}-L{t['l']}-P{t['p']} | "
+                     f"units {t['units']:+.2f} | ROI {t['roi'] * 100:+.1f}%")
     con.close()
-    return (f"RECORD W{t['w']}-L{t['l']}-P{t['p']} | units {t['units']:+.2f} | "
-            f"ROI {t['roi'] * 100:+.1f}%")
+    return "\n".join(lines)
 
 
 def weekly_report_text() -> str:
-    """深度切片周报（markdown）：总量 / 按周 / 按市场 / 按修正模式。
+    """深度切片周报（markdown）：策略对比 / 按周 / 按市场 / 按修正模式。
     样本 <30 注时顶部标注"仅供参考"，防止小样本过度解读。"""
     con = analysis_db()
-    t = _totals(con)
     lines: list[str] = []
     lines.append(f"# 预测账本周报（生成 {utc_iso(datetime.now(UTC))[:10]}）")
-    lines.append(f"\n总量：{t['w']}胜 {t['l']}负 {t['p']}走，共 {t['n']} 注；"
-                 f"盈亏 {t['units']:+.2f} / 风险 {t['risked']:.2f} / ROI {t['roi'] * 100:+.1f}%")
 
     def table(title: str, rows: list) -> None:
         lines.append(f"\n### {title}")
@@ -215,11 +267,19 @@ def weekly_report_text() -> str:
             label = r["label"] if r["label"] else "(空)"
             lines.append(f"| {label} | {r['n']} | {r['units']:+.2f} | {roi * 100:+.1f}% |")
 
+    strat_rows = []
+    for s, label in (("value", "价值注(正期望)"), ("flat_fav", "热门平注(跟胜率)")):
+        ts = _totals(con, s)
+        strat_rows.append({"label": label, "n": ts["n"], "units": ts["units"],
+                           "risked": ts["risked"]})
+    table("策略对比", strat_rows)
+
+    t = _totals(con, "value")   # 样本量警告按价值注账本计
     weeks = [{"label": f"{r['wk']} 周", "n": r["n"], "units": r["units"], "risked": r["risked"]}
              for r in con.execute(
                  """SELECT strftime('%Y-%W', graded_at) wk, COUNT(*) n,
                         ROUND(SUM(profit),2) units, ROUND(SUM(stake),2) risked
-                    FROM bet_ledger GROUP BY wk ORDER BY wk""")]
+                    FROM bet_ledger WHERE strategy='value' GROUP BY wk ORDER BY wk""")]
     table("按结算周", weeks)
 
     def _mk_vol(query_sql: str):
@@ -228,10 +288,10 @@ def weekly_report_text() -> str:
 
     table("按市场", _mk_vol(
         """SELECT market k, COUNT(*) n, ROUND(SUM(profit),2) units, ROUND(SUM(stake),2) risked
-           FROM bet_ledger GROUP BY market"""))
+           FROM bet_ledger WHERE strategy='value' GROUP BY market"""))
     table("LLM 修正 vs 零修正（alpha 归因）", _mk_vol(
         """SELECT COALESCE(mode,'?') k, COUNT(*) n, ROUND(SUM(profit),2) units,
-               ROUND(SUM(stake),2) risked FROM bet_ledger GROUP BY k"""))
+               ROUND(SUM(stake),2) risked FROM bet_ledger WHERE strategy='value' GROUP BY k"""))
 
     if t["n"] < 30:
         lines.append("\n> ⚠️ 样本 <30 注：以下结论仅供校准流水线，不作策略解读。")
@@ -245,7 +305,7 @@ def export_csv(path: str = "ledger.csv") -> str:
     rows = con.execute("SELECT * FROM bet_ledger ORDER BY as_of, market, pick").fetchall()
     cols = list(rows[0].keys()) if rows else \
         ["game_id", "as_of", "market", "pick", "odds", "stake", "outcome", "profit",
-         "score_home", "score_away", "graded_at", "mode"]
+         "score_home", "score_away", "graded_at", "mode", "strategy"]
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(cols)

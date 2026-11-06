@@ -17,7 +17,7 @@ _TMP = tempfile.mkdtemp(prefix="nba_test_")
 os.environ["NBA_ANALYSIS_DB"] = os.path.join(_TMP, "analysis.sqlite")
 
 import collector  # noqa: E402
-from nba_data import espn, grading, merge_db, util  # noqa: E402
+from nba_data import dashboard, espn, grading, merge_db, util  # noqa: E402
 from nba_data.store import Store  # noqa: E402
 
 UTC = timezone.utc
@@ -204,6 +204,24 @@ class TestMergeDb(unittest.TestCase):
         s.close()
 
 
+class TestEspnParsing(unittest.TestCase):
+    def test_parse_games_normalizes_espn_aliases(self):
+        # ESPN 记分牌的尼克斯缩写是 NY：必须归一化为 NYK，否则整场被 TEAMS 过滤丢弃
+        ev = {"id": "401909999", "date": "2026-11-06T19:00:00Z", "name": "BOS at NY",
+              "competitions": [{"status": {"type": {"state": "pre"}},
+                                "venue": {"fullName": "Madison Square Garden"},
+                                "competitors": [
+                                    {"homeAway": "home", "score": "",
+                                     "team": {"abbreviation": "NY", "id": "18"}},
+                                    {"homeAway": "away", "score": "",
+                                     "team": {"abbreviation": "BOS", "id": "2"}},
+                                ]}]}
+        out = espn.parse_games([ev])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]["home"], out[0]["away"]), ("NYK", "BOS"))
+        self.assertEqual(out[0]["venue_city"], "New York")
+
+
 class TestGrading(unittest.TestCase):
     def test_outcome(self):
         self.assertEqual(grading._outcome("moneyline", "home", 100, 90, 0, 0), "win")
@@ -233,6 +251,57 @@ class TestGrading(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertEqual(grading.grade_pending(store), 0)      # 再跑一遍也不新增
         store.close()
+
+    def test_flat_favorite_companion_bet(self):
+        import json
+        store = Store(tmpdb("nba.sqlite"))
+        tip = datetime.now(UTC) - timedelta(days=1)
+        store.upsert_game("g8", iso(tip), "BOS", "NYK", None, None, "post", None)
+        store.upsert_result("g8", 110, 100)          # 主队赢 10 分
+        t = tip - timedelta(hours=3)
+        store.add_market_quote("g8", "draftkings", iso(t), spread_line=-4.5, total_line=215.5,
+                               home_odds=1.5, away_odds=2.6)
+        # 价值注押客队冷门，模型胜率却看好主队 → 应另记一笔 flat_fav 主队平注
+        pred = {"bets": [{"market": "moneyline", "pick": "away", "odds": 2.6,
+                          "kelly_stake_frac": 0.02}],
+                "prediction": {"home_win_prob": 0.6}}
+        as_of = iso(t + timedelta(minutes=1))
+        grading.record_prediction("g8", as_of, json.dumps(pred))
+        graded = grading.grade_pending(store)
+        con = grading.analysis_db()
+        rows = con.execute("SELECT strategy, pick, outcome, profit FROM bet_ledger "
+                           "WHERE game_id='g8' ORDER BY strategy").fetchall()
+        self.assertEqual(graded, 2)                  # 价值注 + 对照注各一笔
+        self.assertEqual([(r["strategy"], r["pick"], r["outcome"]) for r in rows],
+                         [("flat_fav", "home", "win"), ("value", "away", "loss")])
+        self.assertAlmostEqual(rows[0]["profit"], grading.FLAT_STAKE * 0.5, places=6)
+        self.assertEqual(grading.grade_pending(store), 0)      # 再跑一遍也不新增
+        con.close()
+        store.close()
+
+    def test_migration_dedups_legacy_duplicates(self):
+        p = tmpdb("legacy.sqlite")
+        con = sqlite3.connect(p)
+        con.executescript("""
+            CREATE TABLE bet_ledger(
+              game_id TEXT NOT NULL, as_of TEXT NOT NULL, market TEXT, pick TEXT,
+              odds REAL, stake REAL, outcome TEXT, profit REAL,
+              score_home REAL, score_away REAL, graded_at TEXT, mode TEXT,
+              PRIMARY KEY(game_id, as_of, market, pick));
+            INSERT INTO bet_ledger VALUES
+              ('x', '2026-11-05T10:00:00+00:00', 'moneyline', 'home',
+               1.5, 0.02, 'win', 0.01, 110, 100, 't', 'llm_adj'),
+              ('x', '2026-11-05T14:00:00+00:00', 'moneyline', 'home',
+               1.5, 0.02, 'win', 0.01, 110, 100, 't', 'llm_adj');
+        """)
+        con.commit()
+        con.close()
+        con = grading.analysis_db(p)                 # 打开即触发重建迁移
+        rows = con.execute("SELECT as_of, strategy FROM bet_ledger").fetchall()
+        con.close()
+        self.assertEqual(len(rows), 1)               # 重复注只保留最早一次
+        self.assertEqual(rows[0]["as_of"], "2026-11-05T10:00:00+00:00")
+        self.assertEqual(rows[0]["strategy"], "value")
 
 
 class TestCollector(unittest.TestCase):
@@ -314,6 +383,46 @@ class TestCollector(unittest.TestCase):
         self.assertGreater(collector.STATS["injuries"], 0)
         self.assertIsNone(store.meta("injok:2026-11-05_01_00PM"))
         store.close()
+
+
+class TestDashboard(unittest.TestCase):
+    def test_renders_overview_and_team_sections(self):
+        db = tmpdb("nba.sqlite")
+        store = Store(db)
+        now = datetime.now(UTC)
+        store.upsert_game("d1", iso(now - timedelta(days=1)), "BOS", "ATL",
+                          None, None, "post", None)
+        store.upsert_result("d1", 110, 105)                    # 客队 BOS 赢 5 分
+        store.upsert_game("d2", iso(now + timedelta(days=1)), "ATL", "BOS",
+                          None, None, "pre", None)
+        store.add_market_quote("d2", "draftkings", iso(now), spread_line=-3.5,
+                               total_line=222.5, home_odds=1.9, away_odds=1.95)
+        store.add_injury_rows("2026-11-06T12:00:00+00:00",
+                              [{"game_date": "2026-11-07", "matchup": "BOS@ATL",
+                                "team": "Atlanta Hawks", "player": "Star X",
+                                "status": "Questionable", "reason": "knee"}],
+                              iso(now))
+        store.add_news_items([{"published_at": iso(now), "source": "ESPN", "tier": "T2",
+                               "title": "Star X tweak", "link": "http://example.com/x",
+                               "team": "ATL"}], iso(now))
+        store.close()
+        out = os.path.join(_TMP, f"dash_{now.strftime('%H%M%S%f')}")
+        path = dashboard.render(db, out)
+        text = open(path, encoding="utf-8").read()
+        self.assertIn("NBA 数据面板", text)
+        self.assertIn("亚特兰大老鹰（ATL）", text)               # 队档案标题（中文队名）
+        self.assertIn("Atlanta Hawks", text)                     # 英文全名保留为副标
+        self.assertIn("Questionable", text)                     # 伤停进入档案
+        self.assertIn("Star X tweak", text)                     # 新闻进入档案
+        self.assertIn("110-105", text)                          # 赛果与比分
+        self.assertIn("预测战绩", text)                          # 双账本区块
+        self.assertIn("让 -3.5", text)                          # 未来赛程盘口（主队视角）
+
+    def test_empty_db_renders_placeholder(self):
+        empty = tmpdb("empty.sqlite")
+        Store(empty).close()
+        path = dashboard.render(empty, os.path.join(_TMP, "dash_empty"))
+        self.assertTrue(os.path.exists(path))
 
 
 if __name__ == "__main__":
