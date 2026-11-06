@@ -120,27 +120,38 @@ def grade_pending(store) -> int:
         as_of = parse_iso(p["as_of"])
         try:
             mk = provider.market(game, as_of)   # 分析时点的盘口线（点时语义）
-        except (MarketDataMissing, Exception):
+        except MarketDataMissing:
             continue                            # 无盘口线无法对让分/总分 → 跳过
+        except Exception:
+            continue                            # 库结构/数据异常：本轮跳过，不影响其它预测
 
         adj = (r.get("prediction") or {}).get("adjustments") or {}
         mode = "zero_adj" if all(abs(v) <= 1e-9 for v in adj.values()) else "llm_adj"
         for b in bets:
             try:
+                # 同一场同一盘口同一方向只记第一次分析：重复运行 run_live 会产生多个 as_of，
+                # 不去重会把同一注重复计入注数与盈亏，ROI 被放大
+                if con.execute("SELECT 1 FROM bet_ledger WHERE game_id=? AND market=? AND pick=?",
+                               (p["game_id"], b["market"], b["pick"])).fetchone():
+                    continue
+                sl, tl = mk.get("spread_line"), mk.get("total_line")
+                if (b["market"] == "spread" and sl is None) or \
+                        (b["market"] == "total" and tl is None):
+                    continue                    # 缺盘口线不能当 0 结算，留待数据补齐
                 o = _outcome(b["market"], b["pick"], sh, sa,
-                             mk.get("spread_line") or 0.0,
-                             mk.get("total_line") or 0.0)
+                             sl if sl is not None else 0.0,
+                             tl if tl is not None else 0.0)
                 stake = float(b.get("kelly_stake_frac") or 0.0)
                 odds = float(b.get("odds") or 0.0)
                 profit = _profit(stake, odds, o)
-                con.execute(
+                cur = con.execute(
                     "INSERT OR IGNORE INTO bet_ledger(game_id, as_of, market, pick, "
                     "odds, stake, outcome, profit, score_home, score_away, graded_at, mode) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (p["game_id"], p["as_of"], b["market"], b["pick"],
                      odds, stake, o, profit, sh, sa,
                      utc_iso(datetime.now(UTC)), mode))
-                graded += 1
+                graded += cur.rowcount
             except (KeyError, ValueError):
                 continue
     con.commit()

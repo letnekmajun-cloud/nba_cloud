@@ -17,10 +17,25 @@ import time
 
 from .store import Store
 from .teams import PDF_TC_TO_TRICODE, FULL_TO_TRICODE, TEAMS
-from .util import http_get
+from .util import http_get, season_year
 
 BASE = "https://api.balldontlie.io/v1/games"
-SEASON = "2026"            # 2026-27 赛季 = BDL 赛季编号 2026
+MIN_INTERVAL = 12.5        # 免费档限 ~5 次/分钟；请求间隔恒定高于限速
+_last_request = 0.0
+
+
+def _season() -> str:
+    """BDL 赛季编号 = 赛季起始年（2026-27 赛季 = "2026"），按当前日期自动推算。"""
+    return str(season_year())
+
+
+def _throttle() -> None:
+    """只在距上一次请求不足 MIN_INTERVAL 时才等待（首个请求/间隔够长时不睡）。"""
+    global _last_request
+    wait = MIN_INTERVAL - (time.monotonic() - _last_request)
+    if wait > 0 and _last_request > 0:
+        time.sleep(wait)
+    _last_request = time.monotonic()
 
 
 def enabled() -> bool:
@@ -47,12 +62,13 @@ def fetch_final_scores(store: Store, et_date: str) -> int:
     返回处理的游戏数（含交叉校验）。et_date: 'YYYY-MM-DD'。"""
     if not enabled():
         return 0
-    url = f"{BASE}?seasons[]={SEASON}&dates[]={et_date}&per_page=50"
+    url = f"{BASE}?seasons[]={_season()}&dates[]={et_date}&per_page=50"
     cursor = None
     n_processed = 0
     for page in range(3):                       # 一天最多 ~15 场，50/页足够
         try:
             target = url if page == 0 else f"{url}&cursor={cursor}"
+            _throttle()
             d = json.loads(http_get(target, headers=_auth()))
         except Exception as e:
             print(f"  [bdl] {et_date}: fetch fail {type(e).__name__} {e}")
@@ -62,8 +78,6 @@ def fetch_final_scores(store: Store, et_date: str) -> int:
         cursor = (d.get("meta") or {}).get("next_cursor")
         if not cursor:
             break
-        time.sleep(12.5)          # 免费档限 ~5 次/分钟；保持恒定低于限速
-    time.sleep(12.5)
     return n_processed
 
 

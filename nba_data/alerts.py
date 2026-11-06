@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import sys
 import threading
 from datetime import datetime, timezone
 
@@ -18,7 +19,12 @@ THRESH: dict[str, int] = {"games": 5, "results": 5, "summaries": 5,
 
 
 def _popup(msg: str, title: str) -> None:
-    """非阻塞启动弹窗线程；非 daemon 线程让进程等到用户点击为止。"""
+    """非阻塞启动弹窗线程；非 daemon 线程让进程等到用户点击为止。
+    非 Windows（如 GitHub Actions）没有桌面：改为输出 Actions 错误注解，在运行页面可见。"""
+    if not sys.platform.startswith("win"):
+        flat = msg.replace("\n", " ")
+        print(f"::error title={title}::{flat}")
+        return
     try:
         import ctypes
         flags = 0x30 | 0x40000 | 0x10000    # ICONWARNING | TOPMOST | SETFOREGROUND

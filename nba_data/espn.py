@@ -114,8 +114,18 @@ def _score(comp) -> float | None:
 
 
 def _f(x) -> float | None:
+    """线值转 float。兼容 "o220.5"/"u220.5"（大小分前缀）、"PK"/"EVEN"（平盘=0）。"""
+    if x is None:
+        return None
+    if isinstance(x, str):
+        s = x.strip().lower()
+        if s in ("pk", "pick", "pickem", "even", "ev"):
+            return 0.0
+        if s[:1] in ("o", "u"):
+            s = s[1:]
+        x = s
     try:
-        return float(str(x).lstrip("ou").replace("o", "", 1) if isinstance(x, str) else x)
+        return float(x)
     except (TypeError, ValueError):
         return None
 

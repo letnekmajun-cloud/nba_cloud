@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NBA 赛前预测流水线骨架（OpenCode Zen / OpenAI 兼容接口）
+NBA 赛前预测流水线骨架（Command Code 等 OpenAI 兼容接口）
 
 流程（每个时间快照触发一次）：
   ① 采集数据 → ② Prompt A 抽取事实 → ③ 校验/落库 → ④ 重跑量化基线
@@ -14,11 +14,10 @@ NBA 赛前预测流水线骨架（OpenCode Zen / OpenAI 兼容接口）
 
 用法：
   pip install openai pydantic
-  配置写在同目录 .env（OPENCODE_API_KEY / OPENCODE_BASE_URL /
-  OPENCODE_MODEL_A / OPENCODE_MODEL_B；加载器见下方 _load_dotenv）
-  注意：OpenCode Go 订阅的规范端点是
-  https://opencode.ai/inference/go/openai/v1
-  （客户端会自动带 x-opencode-session 会话头与自定义 User-Agent）
+  配置写在同目录 .env（加载器见下方 _load_dotenv）：
+    LLM_API_KEY / LLM_BASE_URL / LLM_MODEL_A / LLM_MODEL_B
+  前缀也可用 COMMANDCODE_* / CMD_* / 旧的 OPENCODE_*（取第一个设置了 *_API_KEY 的前缀）。
+  默认服务商 Command Code：https://api.commandcode.ai/provider/v1（OpenAI 兼容，Bearer 鉴权）。
   python nba_llm_pipeline.py --list-models                 # 查看可用模型
   python nba_llm_pipeline.py --dry-run                     # 不调用 API，用假数据跑通流程
 
@@ -35,6 +34,7 @@ import re
 import sqlite3
 import statistics
 import time
+import urllib.error
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
@@ -69,7 +69,7 @@ def _load_dotenv() -> None:
                     value = value[1:-1]
                 elif " #" in value:                       # 未加引号时的行内注释
                     value = value.split(" #", 1)[0].strip()
-                if key and key not in os.environ:
+                if key and not os.environ.get(key):             # 空串视为未设置
                     os.environ[key] = value
         break
 
@@ -77,11 +77,33 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 # ============================== 配置 ==============================
-BASE_URL = os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/v1")
-API_KEY = os.getenv("OPENCODE_API_KEY", "")
-# 注意：必须选 chat/completions 兼容的模型（用 --list-models 查，并对照 OpenCode 文档）
-MODEL_A = os.getenv("OPENCODE_MODEL_A", "")  # 抽取任务，可用较便宜的模型
-MODEL_B = os.getenv("OPENCODE_MODEL_B", "")  # 判断任务，建议用更强的模型
+DEFAULT_BASE_URL = "https://api.commandcode.ai/provider/v1"     # Command Code
+# 配置变量前缀（按优先级）：LLM_*（推荐）> COMMANDCODE_* > CMD_* > OPENCODE_*（旧）。
+# 取「第一个设置了 *_API_KEY 的前缀」，其余项（BASE_URL / MODEL_A / MODEL_B）都从同一前缀读，
+# 避免旧服务商的残留变量与新服务商的 key 混用。
+_PREFIXES = ("LLM", "COMMANDCODE", "CMD", "OPENCODE")
+
+
+def _provider_prefix() -> str:
+    for p in _PREFIXES:
+        if os.getenv(f"{p}_API_KEY"):
+            return p
+    return _PREFIXES[0]
+
+
+PROVIDER_PREFIX = _provider_prefix()
+
+
+def _cfg(name: str, default: str = "") -> str:
+    return os.getenv(f"{PROVIDER_PREFIX}_{name}", "") or default
+
+
+BASE_URL = _cfg("BASE_URL", DEFAULT_BASE_URL)
+API_KEY = _cfg("API_KEY")
+# 注意：Command Code 的 Claude 系列只走 /messages，其余模型走 /chat/completions；
+# 两种都已支持（见 LLMClient）。用 --list-models 查可用模型与各自支持的端点。
+MODEL_A = _cfg("MODEL_A")      # 抽取任务，可用较便宜的模型
+MODEL_B = _cfg("MODEL_B")      # 判断任务，建议用更强的模型
 DB_PATH = os.getenv("NBA_DB", "llm_calls.sqlite")
 
 PROMPT_VERSION = {"A": "a_v1", "B": "b_v1"}
@@ -240,62 +262,131 @@ class LLM(Protocol):
     def chat(self, model: str, messages: list[dict], temperature: float) -> str: ...
 
 
-class OpenCodeLLM:
-    """OpenAI 兼容客户端。
-    OpenCode Go 订阅要求：自定义 User-Agent + 稳定会话头 x-opencode-session，
-    规范端点 https://opencode.ai/inference/go/openai/v1（见 opencode.ai 文档 console/go）。"""
+class LLMHTTPError(RuntimeError):
+    """/messages 路径的 HTTP 错误（带 status_code，与 openai SDK 异常同一套重试判断）。"""
+
+    def __init__(self, status_code: int, body: str):
+        super().__init__(f"HTTP {status_code}: {body}")
+        self.status_code = status_code
+
+
+def messages_only(model: str) -> bool:
+    """Command Code 的 Claude 模型 ID 不带服务商前缀（claude-sonnet-5-5），
+    只支持 Anthropic /messages；其余（deepseek/…、gpt-…、z-ai/… 等）走 /chat/completions。"""
+    m = (model or "").lower()
+    return "/" not in m and m.startswith("claude")
+
+
+# 这些状态码重试没有意义（配置/权限/请求本身的问题），直接抛出
+FATAL_STATUS = (400, 401, 403, 404, 413, 422)
+
+
+class LLMClient:
+    """OpenAI 兼容客户端（默认对接 Command Code）。
+    - 非 Claude 模型：OpenAI SDK -> {base}/chat/completions，Bearer 鉴权
+    - Claude 模型：  {base}/messages（Anthropic 格式；Command Code 上 Claude 不支持 chat/completions）
+    - 遇到 400 且报错提到 temperature 的模型（部分推理模型只接受默认值），自动去掉 temperature 重试
+    - 若 base_url 指向 opencode.ai，则自动带其要求的 x-opencode-session 会话头（旧服务商兼容）"""
 
     def __init__(self, base_url: str = BASE_URL, api_key: str = API_KEY, retries: int = 6):
-        """retries 默认 6：上游（如 gemini/glm）偶发超时/瞬时 429 时多给几次机会，
-        单次最长退避 12s（整链最坏 ~6×90s+退避）。"""
+        """retries 默认 6：上游偶发超时/瞬时 429/502 时多给几次机会，单次最长退避 12s。"""
         from openai import OpenAI
         if not api_key:
-            raise RuntimeError("缺少 OPENCODE_API_KEY")
-        # 会话 ID：优先环境变量；否则每次进程（≈一次流水线运行）生成一个稳定值
-        session_id = os.getenv("OPENCODE_SESSION_ID", "") or str(uuid.uuid4())
-        headers = {
-            "User-Agent": os.getenv("OPENCODE_USER_AGENT", "nba-llm-pipeline/1.0"),
-            "x-opencode-session": session_id,
-        }
-        self.client = OpenAI(base_url=base_url, api_key=api_key, timeout=90,
-                             max_retries=0, default_headers=headers)
-        self.retries = retries
+            raise RuntimeError(f"缺少 API key（{PROVIDER_PREFIX}_API_KEY）")
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
-        self.headers = {"User-Agent": os.getenv("OPENCODE_USER_AGENT", "nba-llm-pipeline/1.0"),
-                        "x-opencode-session": session_id}
+        # 推理型模型（gpt-6 / kimi / glm 等）阶段 B 可能超过 90s，可用 LLM_TIMEOUT 调大
+        self.timeout = float(os.getenv("LLM_TIMEOUT", "90") or 90)
+        self.retries = retries
+        self.max_tokens = int(os.getenv("LLM_MAX_TOKENS", "8192"))   # 仅 /messages 必填
+        self.headers = {"User-Agent": os.getenv("LLM_USER_AGENT", "nba-llm-pipeline/1.0")}
+        if "opencode.ai" in self.base_url:
+            self.headers["x-opencode-session"] = (
+                os.getenv("OPENCODE_SESSION_ID", "") or str(uuid.uuid4()))
+        self.client = OpenAI(base_url=self.base_url, api_key=api_key, timeout=self.timeout,
+                             max_retries=0, default_headers=self.headers)
+        self.no_temperature: set[str] = set()
 
+    # ---------------- 单次调用 ----------------
+    def _call(self, model: str, messages: list[dict], temperature: float) -> str:
+        temp = None if model in self.no_temperature else temperature
+        if messages_only(model):
+            return self._call_messages(model, messages, temp)
+        kw = {} if temp is None else {"temperature": temp}
+        r = self.client.chat.completions.create(model=model, messages=messages, **kw)
+        return r.choices[0].message.content or ""
+
+    def _call_messages(self, model: str, messages: list[dict], temperature: float | None) -> str:
+        system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+        body: dict = {"model": model, "max_tokens": self.max_tokens,
+                      "messages": [m for m in messages if m["role"] != "system"]}
+        if system:
+            body["system"] = system
+        if temperature is not None:
+            body["temperature"] = temperature
+        req = urllib.request.Request(
+            self.base_url + "/messages", data=json.dumps(body).encode("utf-8"),
+            headers={**self.headers, "Authorization": f"Bearer {self.api_key}",
+                     "anthropic-version": "2023-06-01", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                data = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise LLMHTTPError(e.code, e.read().decode("utf-8", "replace")[:500]) from None
+        return "".join(b.get("text", "") for b in data.get("content", [])
+                       if b.get("type") == "text")
+
+    # ---------------- 带重试的对外接口 ----------------
     def chat(self, model: str, messages: list[dict], temperature: float) -> str:
         if not model:
-            raise RuntimeError("未设置模型 ID（OPENCODE_MODEL_A / OPENCODE_MODEL_B）")
+            raise RuntimeError(
+                f"未设置模型 ID（{PROVIDER_PREFIX}_MODEL_A / {PROVIDER_PREFIX}_MODEL_B）")
         for i in range(self.retries):
             try:
                 print(f"[llm] {model} 第 {i + 1}/{self.retries} 次尝试…", flush=True)
                 t0 = time.perf_counter()
-                r = self.client.chat.completions.create(
-                    model=model, messages=messages, temperature=temperature)
-                out = r.choices[0].message.content or ""
+                out = self._call(model, messages, temperature)
                 print(f"[llm] 完成，耗时 {time.perf_counter() - t0:.0f}s，"
                       f"{len(out)} 字符", flush=True)
                 return out
-            except Exception as e:  # 网络错误、5xx、限流 → 指数退避；4xx 配置类错误直接抛出
+            except Exception as e:
                 status = getattr(e, "status_code", None)
-                if status in (400, 401, 403, 404) or i == self.retries - 1:
+                if (status == 400 and model not in self.no_temperature
+                        and "temperature" in str(e).lower()):
+                    self.no_temperature.add(model)      # 该模型不接受自定义 temperature
+                    print(f"[llm] {model} 不接受 temperature，改用默认值重试", flush=True)
+                    continue
+                # 网络错误、5xx、429 → 指数退避；配置/权限类错误直接抛出
+                if status in FATAL_STATUS or i == self.retries - 1:
                     raise
                 time.sleep(min(2 ** i, 12))
         return ""
 
     def list_models(self) -> list[str]:
-        """Go 的模型列表端点与 chat 端点根不同：
-        chat = .../go/openai/v1/chat/completions，models = .../go/v1/models（官方文档）。"""
+        """模型列表（含各模型支持的端点，便于挑选 chat/completions 或 /messages 可用的）。
+        Command Code：{base}/models；opencode Go 的 models 端点根与 chat 不同（/openai/v1 -> /v1）。"""
         raw = self.base_url.replace("/openai/v1", "/v1") if "/openai/v1" in self.base_url \
             else self.base_url
-        url = raw.rstrip("/") + "/models"
-        headers = {"Authorization": f"Bearer {self.api_key}", **self.headers}
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(
+            raw.rstrip("/") + "/models",
+            headers={"Authorization": f"Bearer {self.api_key}", **self.headers})
         with urllib.request.urlopen(req, timeout=60) as r:
             data = json.loads(r.read().decode("utf-8"))
-        return [m["id"] for m in data.get("data", [])]
+        items = data.get("data") or data.get("models") or []
+        out: list[str] = []
+        for m in items:
+            if isinstance(m, str):
+                out.append(m)
+                continue
+            mid = m.get("id") or m.get("name")
+            if not mid:
+                continue
+            eps = m.get("supported_endpoints")
+            out.append(f"{mid}  [{', '.join(map(str, eps))}]" if eps else str(mid))
+        return out
+
+
+OpenCodeLLM = LLMClient        # 旧名兼容
 
 
 def extract_json(raw: str) -> dict:
@@ -321,6 +412,12 @@ def log_call(stage: str, game_id: str, as_of: datetime, model: str,
     con.close()
 
 
+class SchemaError(RuntimeError):
+    """模型多次输出都不符合 schema（内容问题，可容忍：该次采样作废）。
+    与调用层错误（鉴权/权限/限流/网络，LLMHTTPError 等）严格区分：后者必须向上抛，
+    否则阶段 B 会把全部采样静默吞掉，报告里变成"样本不足、不做修正"，看起来像克制，实为故障。"""
+
+
 def call_json(llm: LLM, model: str, system: str, user: str, schema: type[BaseModel],
               temperature: float, *, stage: str, game_id: str, as_of: datetime,
               max_fix: int = 2) -> BaseModel:
@@ -336,7 +433,7 @@ def call_json(llm: LLM, model: str, system: str, user: str, schema: type[BaseMod
             log_call(stage, game_id, as_of, model, user, raw, False)
             msgs += [{"role": "assistant", "content": raw},
                      {"role": "user", "content": f"输出不符合 schema：{str(e)[:500]}\n请只输出修正后的 JSON。"}]
-    raise RuntimeError(f"阶段 {stage} 多次输出不合规")
+    raise SchemaError(f"阶段 {stage} 多次输出不合规")
 
 
 # ============================== 阶段 A：事实抽取 ==============================
@@ -448,7 +545,7 @@ def review(llm: LLM, game: Game, as_of: datetime, base: Baseline, market: dict,
         try:
             out.append(call_json(llm, MODEL_B, SYSTEM_B, user, ReviewB, TEMP_B,
                                  stage="B", game_id=game.game_id, as_of=as_of))
-        except RuntimeError:
+        except SchemaError:             # 只容忍"内容不合规"；调用失败（401/403/网络…）照常上抛
             continue
     return out
 
@@ -642,7 +739,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.list_models:
-        print("\n".join(OpenCodeLLM().list_models()))
+        print("\n".join(LLMClient().list_models()))
         return
     if args.dry_run:
         MODEL_A = MODEL_B = "fake-model"
@@ -651,7 +748,7 @@ def main() -> None:
         result = run_snapshot(FakeLLM(), DemoProvider(), DemoBaseline(), game, now)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
-    print("实盘模式需要你实现 DataProvider 和 BaselineModel，然后调用 run_snapshot(OpenCodeLLM(), ...)")
+    print("实盘模式需要你实现 DataProvider 和 BaselineModel，然后调用 run_snapshot(LLMClient(), ...)")
 
 
 if __name__ == "__main__":

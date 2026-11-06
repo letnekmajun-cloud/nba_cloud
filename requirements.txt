@@ -1,0 +1,4 @@
+pdfplumber>=0.11
+pydantic>=2.0
+# 仅真实 LLM 模式需要（云端采集不需要）：
+# openai>=1.0

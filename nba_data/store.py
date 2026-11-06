@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .teams import TEAMS
 from .util import UTC, utc_iso
@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS game_details(
 CREATE TABLE IF NOT EXISTS results(
   game_id    TEXT PRIMARY KEY,    -- 已完赛比赛（status=post）的最终比分
   score_home REAL, score_away REAL,
-  updated_at TEXT);
+  updated_at TEXT,
+  first_seen TEXT);               -- 比分首次入库时刻（点时可见性；updated_at 会被刷新，不能用）
 
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
@@ -105,8 +106,17 @@ class Store:
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
+        self._migrate()
         self.con.commit()
         self._seed_teams()
+
+    def _migrate(self) -> None:
+        """老库平滑升级（只加列，不动已有数据）。"""
+        if "first_seen" not in self._cols("results"):
+            self.con.execute("ALTER TABLE results ADD COLUMN first_seen TEXT")
+
+    def _cols(self, table: str) -> list[str]:
+        return [r[1] for r in self.con.execute(f"PRAGMA table_info({table})")]
 
     def close(self) -> None:
         self.con.close()
@@ -141,14 +151,16 @@ class Store:
         self.con.commit()
 
     def add_injury_rows(self, report_ts: str, rows: list[dict], fetched_at: str) -> int:
+        """append-only：同一报告的同一行只记第一次（保留最早的 fetched_at）。返回新增行数。"""
+        before = self.con.total_changes
         self.con.executemany(
-            """INSERT OR REPLACE INTO injury_reports(report_ts, game_date, matchup, team,
+            """INSERT OR IGNORE INTO injury_reports(report_ts, game_date, matchup, team,
                     player, status, reason, fetched_at)
                VALUES(?,?,?,?,?,?,?,?)""",
             [(report_ts, r["game_date"], r["matchup"], r["team"], r["player"],
               r["status"], r["reason"], fetched_at) for r in rows])
         self.con.commit()
-        return len(rows)
+        return self.con.total_changes - before
 
     def add_news_items(self, items: list[dict], fetched_at: str) -> int:
         import hashlib
@@ -184,21 +196,43 @@ class Store:
         self.con.commit()
 
     def upsert_result(self, game_id: str, score_home: float, score_away: float) -> None:
+        now_dt = datetime.now(UTC)
+        now = utc_iso(now_dt)
+        # first_seen 只在首次插入时写入，之后的刷新不改它（点时可见性依据）。
+        # 回填历史（开赛已超 12 小时才入库）时，当时其实早就公开了：
+        # 用「开赛 + 3 小时」近似完赛时刻，避免回测把这些比赛误判为"未来才知道"。
+        first_seen = now
+        g = self.con.execute("SELECT tipoff_utc FROM games WHERE game_id=?",
+                             (game_id,)).fetchone()
+        if g and g["tipoff_utc"]:
+            tip = datetime.fromisoformat(g["tipoff_utc"])
+            if now_dt - tip > timedelta(hours=12):
+                first_seen = utc_iso(tip + timedelta(hours=3))
+        now_first = first_seen
         self.con.execute(
-            "INSERT OR REPLACE INTO results(game_id, score_home, score_away, updated_at) "
-            "VALUES(?,?,?,?)",
-            (game_id, score_home, score_away, utc_iso(datetime.now(UTC))))
+            "INSERT INTO results(game_id, score_home, score_away, updated_at, first_seen) "
+            "VALUES(?,?,?,?,?) "
+            "ON CONFLICT(game_id) DO UPDATE SET score_home=excluded.score_home, "
+            "score_away=excluded.score_away, updated_at=excluded.updated_at",
+            (game_id, score_home, score_away, now, now_first))
         self.con.commit()
 
     def rating_results(self, since_iso: str, as_of_iso: str) -> list[sqlite3.Row]:
-        """力量评级与回测用的历史比赛结果。tipoff < as_of 保证点时正确性：
-        as_of 在开赛前的回测时刻，这场之后的比分不可能被看到。"""
+        """力量评级与回测用的历史比赛结果。
+        点时规则：开赛早于 as_of，且比分在 as_of 之前已入库（first_seen<=as_of）。
+        只看开赛时间不够——as_of 之前开赛、之后才打完的比赛，其最终比分当时不可见。
+        first_seen 为空的老数据（升级前入库）退化为只按开赛时间判断。"""
+        seen_clause = "AND (r.first_seen IS NULL OR r.first_seen<=?)" \
+            if "first_seen" in self._cols("results") else ""
+        args: list = [since_iso, as_of_iso]
+        if seen_clause:
+            args.append(as_of_iso)
         return self.con.execute(
-            """SELECT g.game_id, g.tipoff_utc, g.home, g.away, r.score_home, r.score_away
+            f"""SELECT g.game_id, g.tipoff_utc, g.home, g.away, r.score_home, r.score_away
                FROM results r JOIN games g ON g.game_id = r.game_id
                WHERE g.tipoff_utc>=? AND g.tipoff_utc<? AND r.score_home IS NOT NULL
-                 AND r.score_away IS NOT NULL
-               ORDER BY g.tipoff_utc""", (since_iso, as_of_iso)).fetchall()
+                 AND r.score_away IS NOT NULL {seen_clause}
+               ORDER BY g.tipoff_utc""", args).fetchall()
 
     def set_meta(self, key: str, value: str) -> None:
         self.con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", (key, value))
@@ -238,10 +272,13 @@ class Store:
 
     def news_for_teams(self, teams: tuple[str, str], as_of_iso: str, since_iso: str,
                        limit: int = 40) -> list[sqlite3.Row]:
+        """点时：既要在 as_of 前发布，也要在 as_of 前已被我们抓到（fetched_at）。
+        否则回测会读到当时还没入库的新闻。"""
         return self.con.execute(
             "SELECT * FROM news_items WHERE team IN (?,?) AND published_at<=? AND published_at>=? "
+            "AND (fetched_at IS NULL OR fetched_at<=?) "
             "ORDER BY published_at DESC LIMIT ?",
-            (*teams, as_of_iso, since_iso, limit)).fetchall()
+            (*teams, as_of_iso, since_iso, as_of_iso, limit)).fetchall()
 
     def last_game_before(self, tricode: str, before_iso: str) -> sqlite3.Row | None:
         return self.con.execute(

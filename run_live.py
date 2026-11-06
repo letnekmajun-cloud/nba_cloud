@@ -6,8 +6,9 @@
   python run_live.py --game-id 401909922      # 指定一场
 
 真实 LLM 的配置写在项目根目录 .env（零依赖加载，见 nba_data/dotenv.py）：
-  OPENCODE_API_KEY / OPENCODE_BASE_URL（默认 https://opencode.ai/zen/v1）
-  OPENCODE_MODEL_A（抽取）/ OPENCODE_MODEL_B（判断）
+  LLM_API_KEY / LLM_BASE_URL（默认 Command Code: https://api.commandcode.ai/provider/v1）
+  LLM_MODEL_A（抽取）/ LLM_MODEL_B（判断）
+  前缀也可用 COMMANDCODE_* / CMD_* / 旧的 OPENCODE_*（取第一个设置了 *_API_KEY 的前缀）。
   真实环境变量可覆盖 .env 中的同名键。
   用 `python nba_llm_pipeline.py --list-models` 查可用模型。
 
@@ -67,12 +68,16 @@ class FallbackMarketProvider:
 
 
 def pick_llm(fake: bool):
-    real_ready = all([os.getenv("OPENCODE_API_KEY"), os.getenv("OPENCODE_MODEL_A"),
-                      os.getenv("OPENCODE_MODEL_B")])
+    real_ready = all([pipe.API_KEY, pipe.MODEL_A, pipe.MODEL_B])
     if not fake and real_ready:
-        print(f"LLM: OpenCodeLLM (A={os.getenv('OPENCODE_MODEL_A')}, "
-              f"B={os.getenv('OPENCODE_MODEL_B')})")
-        return pipe.OpenCodeLLM()
+        print(f"LLM: {pipe.PROVIDER_PREFIX} @ {pipe.BASE_URL} "
+              f"(A={pipe.MODEL_A}, B={pipe.MODEL_B})")
+        return pipe.LLMClient()
+    if not fake:
+        missing = [n for n, v in (("API_KEY", pipe.API_KEY), ("MODEL_A", pipe.MODEL_A),
+                                  ("MODEL_B", pipe.MODEL_B)) if not v]
+        print(f"WARNING: LLM config incomplete, missing "
+              f"{', '.join(f'{pipe.PROVIDER_PREFIX}_{m}' for m in missing)}")
     print("LLM: FakeLLM (canned outputs -- plumbing test only, NOT real predictions)")
     return pipe.FakeLLM()
 
