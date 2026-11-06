@@ -32,12 +32,20 @@ from nba_data.store import Store
 from nba_data.util import et_now, parse_iso, utc_iso
 
 # 本轮各源真实失败计数（网络错误/解析异常才算；"未发布/无数据"不算）
-STATS: dict[str, int] = {"games": 0, "summaries": 0, "injuries": 0, "news": 0}
+STATS: dict[str, int] = {"games": 0, "results": 0, "summaries": 0, "injuries": 0, "news": 0}
 LAST_ERR: dict[str, str] = {}
+BDL_RECENT_DAYS = 3          # BDL 只对最近几天兜底/校验（免费档限速，旧日期没必要）
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _fail(source: str, msg: str) -> None:
+    """记一次真实失败（计入连击告警）并打印。"""
+    STATS[source] += 1
+    LAST_ERR[source] = msg
+    print(msg)
 
 
 def cmd_games(store: Store, lookback: int = 1, lookahead: int = 2) -> None:
@@ -50,9 +58,7 @@ def cmd_games(store: Store, lookback: int = 1, lookahead: int = 2) -> None:
         try:
             evs = espn.fetch_scoreboard(d.strftime("%Y%m%d"))
         except Exception as e:
-            STATS["games"] += 1
-            LAST_ERR["games"] = f"{type(e).__name__}: {e}"
-            print(f"games: {d} fetch fail: {type(e).__name__} {e}")
+            _fail("games", f"games: {d} fetch fail: {type(e).__name__} {e}")
             continue
         for g in espn.parse_games(evs):
             store.upsert_game(g["game_id"], utc_iso(parse_iso(g["tipoff_utc"])),
@@ -83,7 +89,7 @@ def cmd_results(store: Store, days: int = 3) -> None:
         try:
             evs = espn.fetch_scoreboard(d.strftime("%Y%m%d"))
         except Exception as e:
-            print(f"results: {d} fetch fail: {type(e).__name__} {e}")
+            _fail("results", f"results: {d} fetch fail: {type(e).__name__} {e}")
             continue
         for g in espn.parse_games(evs):
             store.upsert_game(g["game_id"], utc_iso(parse_iso(g["tipoff_utc"])),
@@ -99,7 +105,7 @@ def cmd_results(store: Store, days: int = 3) -> None:
     # BDL 双通道：兜底（ESPN 漏的部分补上）+ 交叉校验（比分不一致时告警）
     if bdl.enabled():
         n_bdl = 0
-        for d in dates:
+        for d in dates[-BDL_RECENT_DAYS:]:
             n_bdl += bdl.fetch_final_scores(store, d.isoformat())
         print(f"results: BDL pass processed {n_bdl} fill(s)/check(s)")
     # 自动对账：新比分入库后立即结算待账预测
@@ -121,18 +127,20 @@ def cmd_summaries(store: Store, hours: int = 36) -> None:
         try:
             s = espn.fetch_summary(g["game_id"])
         except Exception as e:
-            STATS["summaries"] += 1
-            LAST_ERR["summaries"] = f"{type(e).__name__}: {e}"
-            print(f"  [{g['game_id']}] fetch fail: {type(e).__name__} {e}")
+            _fail("summaries", f"  [{g['game_id']}] fetch fail: {type(e).__name__} {e}")
             continue
-        mk = espn.parse_market(s)
-        if mk:
-            book = mk.pop("book")
-            store.add_market_quote(g["game_id"], book, utc_iso(now), **mk)
-        store.add_game_details(
-            g["game_id"], utc_iso(now),
-            officials=json.dumps(espn.parse_officials(s), ensure_ascii=False),
-            injuries_json=json.dumps(espn.parse_injuries_fallback(s), ensure_ascii=False))
+        try:
+            mk = espn.parse_market(s)
+            if mk:
+                book = mk.pop("book")
+                store.add_market_quote(g["game_id"], book, utc_iso(now), **mk)
+            store.add_game_details(
+                g["game_id"], utc_iso(now),
+                officials=json.dumps(espn.parse_officials(s), ensure_ascii=False),
+                injuries_json=json.dumps(espn.parse_injuries_fallback(s), ensure_ascii=False))
+        except Exception as e:      # 单场解析异常（接口改版/脏数据）不拖垮整轮
+            _fail("summaries", f"  [{g['game_id']}] parse fail: {type(e).__name__} {e}")
+            continue
         tag = "no odds" if not mk else \
             f"spread={mk['spread_line']} total={mk['total_line']} ml={mk['home_odds']}/{mk['away_odds']}"
         print(f"  [{g['game_id']}] {g['away']}@{g['home']} {tag}")
@@ -145,7 +153,9 @@ def cmd_injuries(store: Store) -> None:
     found = 0
     for report_ts, url, day, stamp, et_dt in injpdf.probe_reports(et):
         cache_key = f"injmiss:{day}_{stamp}"
-        if store.meta(cache_key):
+        ok_key = f"injok:{day}_{stamp}"
+        # 缺失（已过窗口仍无）或已入库的报告都不再重复下载（PDF 一旦发布不会再变）
+        if store.meta(cache_key) or store.meta(ok_key):
             continue
         try:
             data = injpdf.fetch_pdf(url)
@@ -156,18 +166,22 @@ def cmd_injuries(store: Store) -> None:
                 if et_dt <= et - timedelta(minutes=30):
                     store.set_meta(cache_key, "miss")
                 continue
-            STATS["injuries"] += 1
-            LAST_ERR["injuries"] = f"{type(e).__name__}: {e}"
-            print(f"  {day} {stamp}: {type(e).__name__} {e}")
+            _fail("injuries", f"  {day} {stamp}: {type(e).__name__} {e}")
             continue
         try:
             rows = injpdf.parse_pdf(data)
         except Exception as e:
-            print(f"  {day} {stamp}: parse fail {type(e).__name__} {e}")
+            _fail("injuries", f"  {day} {stamp}: parse fail {type(e).__name__} {e}")
+            continue
+        if not rows:
+            # PDF 下载成功却解析不出一行：多半是版式改版（COL_EDGES 失效），计入告警；
+            # 不写 ok 缓存，下一轮会重试（修好解析器后能自动补回）
+            _fail("injuries", f"  {day} {stamp}: parsed 0 rows (PDF layout changed?)")
             continue
         n = store.add_injury_rows(report_ts, rows, now_iso)
+        store.set_meta(ok_key, now_iso)
         found += 1
-        print(f"  report {day} {stamp}: {n} row(s)")
+        print(f"  report {day} {stamp}: {n} new row(s) of {len(rows)}")
     print(f"injuries: ingested {found} report(s)")
 
 
@@ -184,9 +198,7 @@ def cmd_news(store: Store, hours: int = 48) -> None:
         try:
             arts = espn.fetch_team_news(espn_id, limit=50)
         except Exception as e:
-            STATS["news"] += 1
-            LAST_ERR["news"] = f"{type(e).__name__}: {e}"
-            print(f"  {tc}: {type(e).__name__} {e}")
+            _fail("news", f"  {tc}: {type(e).__name__} {e}")
             continue
         items = espn.parse_news(arts, team=tc)
         added = store.add_news_items(items, utc_iso(now))
@@ -215,8 +227,9 @@ def cmd_status(store: Store) -> None:
           f"(latest report: {count('SELECT MAX(report_ts) n FROM injury_reports')})")
     print(f"news_items:     {count('SELECT COUNT(*) n FROM news_items')}")
     print(f"game_details:   {count('SELECT COUNT(*) n FROM game_details')}")
-    n_wayback = count("SELECT COUNT(*) n FROM meta WHERE key LIKE 'injmiss%'")
-    print(f"injmiss cache:  {n_wayback}")
+    n_ok = count("SELECT COUNT(*) n FROM meta WHERE key LIKE 'injok:%'")
+    n_miss = count("SELECT COUNT(*) n FROM meta WHERE key LIKE 'injmiss:%'")
+    print(f"injury cache:   {n_ok} ingested / {n_miss} missing")
     act = alerts.active(store)
     if act:
         for src, streak, ts in act:
@@ -236,24 +249,32 @@ def main() -> None:
     args = ap.parse_args()
 
     store = Store(args.db)
+    crashed: list[str] = []
     try:
         if args.cmd == "status":
             cmd_status(store)
             return
-        if args.cmd in ("games", "all"):
-            cmd_games(store)
-        if args.cmd in ("results", "all"):
-            cmd_results(store, days=args.results_days)
-        if args.cmd in ("summaries", "all"):
-            cmd_summaries(store)
-        if args.cmd in ("injuries", "all"):
-            cmd_injuries(store)
-        if args.cmd in ("news", "all"):
-            cmd_news(store)
-        # 心跳：任何一次成功采集后记录（status 自检看这里）
+        steps = [
+            ("games", lambda: cmd_games(store)),
+            ("results", lambda: cmd_results(store, days=args.results_days)),
+            ("summaries", lambda: cmd_summaries(store)),
+            ("injuries", lambda: cmd_injuries(store)),
+            ("news", lambda: cmd_news(store)),
+        ]
+        ran: list[str] = []
+        for name, fn in steps:
+            if args.cmd not in (name, "all"):
+                continue
+            ran.append(name)
+            try:
+                fn()
+            except Exception as e:   # 单个命令意外崩溃：记入告警，不影响其余命令与记账
+                crashed.append(name)
+                _fail(name, f"{name}: UNEXPECTED {type(e).__name__}: {e}")
+        # 心跳：任何一次采集跑完后记录（status 自检看这里）
         store.set_meta("last_collect", utc_iso(datetime.now(timezone.utc)))
-        # 连击告警记账：每个源按本轮失败数评估（一轮零失败会清零重启计数）
-        for source in ("games", "summaries", "injuries", "news"):
+        # 连击告警记账：只评估本次实际运行的源（一轮零失败会清零重启计数）
+        for source in ran:
             alerts.record(store, source, STATS.get(source, 0),
                           LAST_ERR.get(source, ""))
         n_alerts = len(alerts.active(store))
@@ -261,6 +282,8 @@ def main() -> None:
             print(f"ALERT: {n_alerts} source(s) in failure-streak state")
     finally:
         store.close()
+    if crashed:
+        raise SystemExit(f"collector: step(s) crashed: {', '.join(crashed)}")
 
 
 if __name__ == "__main__":

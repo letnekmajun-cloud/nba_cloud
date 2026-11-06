@@ -48,6 +48,6 @@ def load_dotenv(path: str | None = None, override: bool = False) -> str | None:
                 value = value[1:-1]
             elif " #" in value:                         # 未加引号时的行内注释
                 value = value.split(" #", 1)[0].strip()
-            if key and (override or key not in os.environ):
+            if key and (override or not os.environ.get(key)):   # 空串视为未设置
                 os.environ[key] = value
     return path

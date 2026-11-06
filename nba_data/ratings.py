@@ -23,10 +23,7 @@ from datetime import datetime, timedelta
 from nba_llm_pipeline import Baseline, Game, norm_cdf
 
 from .store import Store
-from .util import utc_iso
-
-# 常规赛季起点（把季前赛从评级样本里剔除；NBA 26-27 赛季）
-SEASON_START_ISO = "2026-10-20T00:00:00+00:00"
+from .util import season_start_iso, utc_iso
 
 
 class NotEnoughData(RuntimeError):
@@ -52,8 +49,9 @@ class PowerRatingsBaseline:
         if hit:
             return hit
 
+        # 常规赛季起点随 as_of 自动取所属赛季（把季前赛挡在评级样本外，回测历史赛季同样适用）
         since = max(as_of - timedelta(days=self.lookback_days),
-                    datetime.fromisoformat(SEASON_START_ISO))
+                    datetime.fromisoformat(season_start_iso(as_of)))
         rows = self.store.rating_results(utc_iso(since), utc_iso(as_of))
         if not rows:
             raise NotEnoughData(f"no completed games before {as_of.isoformat()}")

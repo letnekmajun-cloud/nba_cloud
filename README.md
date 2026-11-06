@@ -50,7 +50,7 @@ PDF 表格版式（已逆向）：记录间距 36pt；**Reason 双行文本分�
 ## 快速开始
 
 ```bash
-pip install pdfplumber pydantic        # openai 仅真实 LLM 模式需要
+pip install -r requirements.txt       # openai 仅真实 LLM 模式需要（见该文件注释）
 python collector.py all                # 采集：赛程/盘口/伤病/新闻
 python run_live.py --hours 18 --fake-llm   # 端到端验证（不调 LLM API）
 ```
@@ -132,7 +132,9 @@ schtasks /create /tn nba_collect /tr "python C:\nba_forecast\collector.py all" /
 
 ## 云端备份采集（GitHub Actions，免费）
 
-本地睡眠/关机不再丢数据：库里有 `nba.sqlite`，Actions 每 30 分钟自动采集并提交。
+本地睡眠/关机不再丢数据：Actions 按下方节拍自动采集，并把 `nba.sqlite` 发布到 **`data` 分支**
+（`main` 只放代码）。每次运行先从 `data` 分支取回上一次的库，在其上追加新快照，
+所以盘口轨迹、伤病/缺失缓存、告警计数都会跨运行累积。
 
 一次性开通（约 5 分钟）：
 1. 注册/登录 github.com，新建**公开仓库**（如 `nba-forecast`），不要用初始化向导
@@ -147,24 +149,26 @@ schtasks /create /tn nba_collect /tr "python C:\nba_forecast\collector.py all" /
 
 日常可用性（本机）：
 ```bat
-sync_cloud.bat            % 把云端最新数据合入本地库（幂等，INSERT OR IGNORE）
+sync_cloud.bat            % 把云端最新数据合入本地库（幂等；games 以较新者为准，其余快照表取并集）
 python collector.py status
 ```
 
-已知风险：Actions 的 cron 可能延迟几分钟；仓库历史每月增长（快照提交），
-数月后可清理或加 LFS；NBA 官方源在 Actions 美国 IP 下反而全部解锁。
+`data` 分支每次用全新的孤儿提交强制覆盖（只保留最新一份库，同步端也只读最新），
+所以仓库体积不会随快照提交膨胀。各采集步骤互不影响：一个源失败不会阻断其余源，
+也不会阻断发布；失败会在运行页面以 warning 注解出现，连击告警以 error 注解出现。
+已知风险：Actions 的 cron 可能延迟几分钟；NBA 官方源在 Actions 美国 IP 下反而全部解锁。
 频率设计（两相位，只覆盖关机窗口）：
   赛前段 ET 19:00-22:45               → 45 分钟节拍抓临场盘口（8 次/天）
   完赛段 ET 23:00/00:00/01:00         → 3 次抓最终比分供自动对账
   直播进行时段不安排密拍（滚球数据无用途）
-  合计 11 次/天 ≈ 850 分钟/月，私有仓库免费额度（2000 分钟/月）内余量充足；
-  切夏令时时一次性把 cron 的小时位整体 ±1。
+  合计 11 次/天，单次约 1-2 分钟（公开仓库免费；私有仓库在 2000 分钟/月额度内也有余量）；
+  切夏令时时一次性把 cron 的小时位整体 ±1（3 月切夏令时 -1，11 月切回 +1）。
 
 ## 每日例行（实际作息：北京 17:00-次日 08:00 开机，08:00-17:00 关机）
 
 开机窗口覆盖 ET 04:00-19:00：美国白天新闻、17:30 ET 官方伤病报告、
 19:00 ET 前的盘口移动与分数全部在窗口内 → 20:00 分析原料零缺口。
-关机窗口（=NBA 比赛时段）由 GitHub Actions 每小时云端兜底。
+关机窗口（=NBA 比赛时段）由 GitHub Actions 按上述节拍云端兜底。
 
 全自动：登录触发采集（30 分钟一次）；每晚 20:00 `nba_analyze` 自动分析
 并写 `reports\analysis_<当日>.md`。开关机动作不需要任何配置触发。
@@ -198,3 +202,12 @@ python collector.py status      :: 手动兜底自检
 5. ESPN 隐藏接口无官方保障，改版时需更新 `espn.py` 的解析函数。
 6. 部分模型有平台限制：如 `gpt-6-luna` 对部分地区 403、`kimi-k3.1-pro` 拒绝
    temperature=0（需要在 LLM.chat 里按模型调温度）；上游偶发 429，重跑即可。
+
+## 测试
+
+```bash
+python -m unittest discover -t . -s tests -v
+```
+
+覆盖赔率/线值解析（含 `EVEN`/`PK` 脏值）、HTTP 重试、点时可见性（比分 `first_seen`、
+新闻 `fetched_at`）、伤病快照 append-only、库合并、账本去重、采集器的故障隔离。

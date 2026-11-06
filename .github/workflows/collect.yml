@@ -7,10 +7,10 @@ on:
     #   一、赛前段  ET 19:00-22:45（UTC 0-3）：45 分钟节拍抓临场盘口（最后一场 22:00 开打前的线）
     #   二、完赛段  ET 23:00 / 次日 00:00 / 01:00（UTC 4/5/6）：抓最终比分用于自动对账
     # 直播进行时段（ET 22:15-23:00 以后）不安排 45 分钟密拍——滚球数据无用途。
-    # EST（11月-次年3月）；3 月切夏令时后小时位整体 ±1。
-    # 12 次触发/天 × ~2.5 分钟 ≈ 900 分钟/月，低于 2000 分钟免费额度。
-    - cron: "0,45 0-3 * * *"       # 赛前段
-    - cron: "0 4,5,6 * * *"        # 完赛段
+    # EST（11月-次年3月）；3 月切夏令时后小时位整体 -1。
+    # 共 8 + 3 = 11 次触发/天；数据库现在跨运行累积，单次耗时约 1-2 分钟。
+    - cron: "0,45 0-3 * * *"       # 赛前段（8 次）
+    - cron: "0 4,5,6 * * *"        # 完赛段（3 次）
   workflow_dispatch:           # manual trigger (backfill / 改动验证)
 
 concurrency:
@@ -18,46 +18,65 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write          # GITHUB_TOKEN needs write to commit nba.sqlite
+  contents: write          # GITHUB_TOKEN needs write to push the data branch
 
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Install deps
-        run: pip install pdfplumber pydantic
+        run: pip install -r requirements.txt
+
+      # 关键：main 分支不含 nba.sqlite（已 gitignore），每次运行都是空库起步。
+      # 必须先把 data 分支上一次的库取回来，盘口轨迹/告警计数/伤病缓存才能跨运行累积。
+      - name: Restore previous DB from data branch
+        run: |
+          git fetch --depth=1 origin '+refs/heads/data:refs/remotes/origin/data' --no-tags 2>/dev/null || true
+          if git rev-parse -q --verify refs/remotes/origin/data >/dev/null 2>&1; then
+            git show refs/remotes/origin/data:nba.sqlite > nba.sqlite
+            echo "restored nba.sqlite ($(stat -c %s nba.sqlite) bytes)"
+          else
+            echo "no data branch yet, starting from an empty DB"
+          fi
+
       - name: Collect
         env:
           BDL_API_KEY: ${{ secrets.BDL_API_KEY }}   # 可选：比分兜底/交叉校验；未配置则自动跳过
         run: |
-          python collector.py games
-          python collector.py results --results-days 10
-          python collector.py summaries
-          python collector.py injuries
-          python collector.py news
-      - name: Commit updated DB (data branch, keep main code-only)
+          # 各步互不影响：一个源失败不阻断其余源，也不阻断后面的提交（否则已采到的数据会丢）
+          failed=0
+          for step in "games" "results --results-days 10" "summaries" "injuries" "news"; do
+            python collector.py $step || { echo "::warning::collector.py $step failed"; failed=1; }
+          done
+          python collector.py status || true
+          exit $failed
+
+      # 只推库本身：每次用全新的孤儿提交强制覆盖 data 分支。
+      # 同步端（sync_cloud.bat）只读最新一份，历史对它没有价值，这样仓库不会随快照提交膨胀。
+      # 并发由 concurrency 组串行化，不存在两个运行同时推送。
+      - name: Publish DB to data branch
+        if: ${{ !cancelled() }}
         run: |
+          test -s nba.sqlite || { echo "no DB produced, skip publish"; exit 0; }
+          # 把 WAL 合并回主文件，保证单个 .sqlite 文件完整
+          python - <<'PY'
+          import sqlite3
+          c = sqlite3.connect("nba.sqlite")
+          c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+          c.close()
+          PY
           git config user.name "nba-collect-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # 显式 refspec：确保 origin/data 跟踪引用被创建（裸 "git fetch origin data" 不会）
-          git fetch origin '+refs/heads/data:refs/remotes/origin/data' --no-tags 2>/dev/null || true
-          if git rev-parse -q --verify refs/remotes/origin/data >/dev/null 2>&1; then
-            git checkout -q -B data refs/remotes/origin/data
-          else
-            git checkout -q --orphan data
-          fi
-          # data 分支只携带 nba.sqlite：清空索引后强制重加（绕过 .gitignore）
+          git checkout -q --orphan data-publish        # 工作区文件（含 nba.sqlite）保持不动
           git rm -rq --cached . 2>/dev/null || true
           git add -f nba.sqlite
-          if git diff --cached --quiet; then
-            echo "DB unchanged, nothing to commit"
-          else
-            git commit -q -m "data sync $(date -u +%FT%TZ)"
-            git push -q origin data
-            echo "pushed data branch"
-          fi
+          git commit -q -m "data sync $(date -u +%FT%TZ)"
+          git push -q --force origin data-publish:data
+          echo "pushed data branch"

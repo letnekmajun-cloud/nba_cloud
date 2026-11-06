@@ -12,9 +12,11 @@ __pycache__/
 nba_cloud.sqlite
 nba.sqlite-shm
 nba.sqlite-wal
+nba.sqlite-journal
 results.jsonl
 analysis.sqlite
 analysis.sqlite-wal
 analysis.sqlite-shm
 ledger.csv
 reports/
+run_live.lock

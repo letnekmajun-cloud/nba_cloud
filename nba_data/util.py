@@ -16,10 +16,13 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
       "Accept": "application/json,text/plain,*/*"}
 
 
+RETRY_HTTP = {429, 500, 502, 503, 504}
+
+
 def http_get(url: str, timeout: int = 30, retries: int = 3, binary: bool = False,
              headers: dict | None = None):
-    """GET。网络类错误（超时/重置）指数退避重试；HTTP 4xx/5xx 立刻抛出，
-    由调用方区分（伤病 PDF 用 403 表示「该时刻未发布报告」）。"""
+    """GET。网络类错误（超时/重置）与瞬时 HTTP 错误（429/5xx）指数退避重试；
+    其余 4xx 立刻抛出，由调用方区分（伤病 PDF 用 403 表示「该时刻未发布报告」）。"""
     last: Exception | None = None
     for i in range(retries):
         try:
@@ -30,12 +33,27 @@ def http_get(url: str, timeout: int = 30, retries: int = 3, binary: bool = False
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = r.read()
             return data if binary else data.decode("utf-8", "replace")
-        except urllib.error.HTTPError:
-            raise
+        except urllib.error.HTTPError as e:
+            if e.code not in RETRY_HTTP:
+                raise
+            last = e
         except Exception as e:  # 超时、连接重置等
             last = e
-            time.sleep(1 + i)
+        if i < retries - 1:
+            time.sleep(2 ** i)          # 1s, 2s, 4s...
     raise last  # type: ignore[misc]
+
+
+def season_year(dt: datetime | None = None) -> int:
+    """NBA 赛季起始年（2026-27 赛季 = 2026）。8 月起算新赛季。"""
+    dt = dt or datetime.now(ET)
+    d = dt.astimezone(ET)
+    return d.year if d.month >= 8 else d.year - 1
+
+
+def season_start_iso(dt: datetime | None = None) -> str:
+    """该时刻所在赛季的常规赛起点（10 月 20 日 UTC，用于把季前赛挡在评级样本外）。"""
+    return f"{season_year(dt)}-10-20T00:00:00+00:00"
 
 
 # ---------------- 时区（NBA 世界跑在 ET，库内统一 UTC） ----------------
@@ -68,11 +86,20 @@ def et_date_of(dt: datetime) -> str:
 
 # ---------------- 赔率 / 地理 ----------------
 def american_to_decimal(v) -> float | None:
-    """美式赔率转十进制：+120 -> 2.20；-110 -> 1.909。None/0 -> None。"""
+    """美式赔率转十进制：+120 -> 2.20；-110 -> 1.909；"EVEN" -> 2.0。
+    None/0/无法解析 -> None（绝不抛异常：脏数据不应让整轮采集崩溃）。"""
     if v is None:
         return None
-    v = float(v)
-    if v == 0:
+    if isinstance(v, str):
+        s = v.strip().upper().replace("+", "")
+        if s in ("EVEN", "EV", "PK"):
+            return 2.0
+        v = s
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    if v == 0 or v != v:                 # 0 或 NaN
         return None
     return round(1 + (v / 100 if v > 0 else 100 / abs(v)), 3)
 

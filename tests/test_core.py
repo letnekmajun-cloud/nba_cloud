@@ -1,0 +1,320 @@
+"""核心行为回归测试（仅标准库 unittest，无网络）。
+
+运行：  python -m unittest discover -t . -s tests -v
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import tempfile
+import unittest
+import urllib.error
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+# grading 在 import 时绑定账本库路径，必须在 import 前指向临时目录
+_TMP = tempfile.mkdtemp(prefix="nba_test_")
+os.environ["NBA_ANALYSIS_DB"] = os.path.join(_TMP, "analysis.sqlite")
+
+import collector  # noqa: E402
+from nba_data import espn, grading, merge_db, util  # noqa: E402
+from nba_data.store import Store  # noqa: E402
+
+UTC = timezone.utc
+
+
+def iso(dt: datetime) -> str:
+    return util.utc_iso(dt)
+
+
+def tmpdb(name: str) -> str:
+    return os.path.join(tempfile.mkdtemp(dir=_TMP), name)
+
+
+class TestParsing(unittest.TestCase):
+    def test_american_to_decimal(self):
+        self.assertEqual(util.american_to_decimal(-110), 1.909)
+        self.assertEqual(util.american_to_decimal("+120"), 2.2)
+        self.assertEqual(util.american_to_decimal("EVEN"), 2.0)
+        self.assertIsNone(util.american_to_decimal(None))
+        self.assertIsNone(util.american_to_decimal(0))
+        self.assertIsNone(util.american_to_decimal("N/A"))        # 脏数据不抛异常
+
+    def test_line_parsing(self):
+        self.assertEqual(espn._f("o220.5"), 220.5)
+        self.assertEqual(espn._f("u-3"), -3.0)
+        self.assertEqual(espn._f("PK"), 0.0)
+        self.assertEqual(espn._f(-4.5), -4.5)
+        self.assertIsNone(espn._f("abc"))
+        self.assertIsNone(espn._f(None))
+
+    def test_parse_market_survives_even_money(self):
+        summary = {"pickcenter": [{
+            "provider": {"name": "DraftKings"}, "spread": -4.5, "overUnder": 220.5,
+            "homeTeamOdds": {"moneyLine": "EVEN", "spreadOdds": -110, "favorite": True},
+            "awayTeamOdds": {"moneyLine": 120, "spreadOdds": -110, "favorite": False},
+            "moneyline": {"home": {"open": {"odds": "EVEN"}}, "away": {"open": {"odds": "+110"}}},
+        }]}
+        mk = espn.parse_market(summary)          # 以前这里会抛 ValueError 让整轮采集崩溃
+        self.assertEqual(mk["home_odds"], 2.0)
+        self.assertEqual(mk["open_home_odds"], 2.0)
+        self.assertEqual(mk["open_away_odds"], 2.1)
+
+    def test_season_year(self):
+        et = util.ET
+        self.assertEqual(util.season_year(datetime(2026, 11, 6, tzinfo=et)), 2026)
+        self.assertEqual(util.season_year(datetime(2027, 3, 1, tzinfo=et)), 2026)
+        self.assertEqual(util.season_year(datetime(2027, 10, 25, tzinfo=et)), 2027)
+        self.assertTrue(util.season_start_iso(datetime(2027, 3, 1, tzinfo=et))
+                        .startswith("2026-10-20"))
+
+
+class TestHttpRetry(unittest.TestCase):
+    def _http_error(self, code):
+        return urllib.error.HTTPError("http://x", code, "err", {}, None)
+
+    def test_retries_5xx_then_succeeds(self):
+        ok = mock.MagicMock()
+        ok.__enter__.return_value.read.return_value = b"hello"
+        with mock.patch("urllib.request.urlopen",
+                        side_effect=[self._http_error(503), self._http_error(429), ok]), \
+                mock.patch("time.sleep") as sl:
+            self.assertEqual(util.http_get("http://x"), "hello")
+        self.assertEqual([c.args[0] for c in sl.call_args_list], [1, 2])   # 指数退避
+
+    def test_403_raises_immediately(self):
+        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(403)) as uo, \
+                mock.patch("time.sleep"):
+            with self.assertRaises(urllib.error.HTTPError):
+                util.http_get("http://x")
+        self.assertEqual(uo.call_count, 1)        # 伤病 PDF 的 403 = 未发布，不可重试
+
+    def test_gives_up_after_retries(self):
+        with mock.patch("urllib.request.urlopen", side_effect=self._http_error(500)) as uo, \
+                mock.patch("time.sleep"):
+            with self.assertRaises(urllib.error.HTTPError):
+                util.http_get("http://x", retries=3)
+        self.assertEqual(uo.call_count, 3)
+
+
+class TestStorePointInTime(unittest.TestCase):
+    def setUp(self):
+        self.store = Store(tmpdb("nba.sqlite"))
+        self.now = datetime.now(UTC).replace(microsecond=0)
+
+    def tearDown(self):
+        self.store.close()
+
+    def _game(self, gid, tip, home="BOS", away="NYK", status="post"):
+        self.store.upsert_game(gid, iso(tip), home, away, None, None, status, None)
+
+    def test_live_result_not_visible_before_it_was_known(self):
+        # 1 小时前开赛、刚刚才入库比分：回测在 30 分钟前看不到这场的最终比分
+        self._game("g1", self.now - timedelta(hours=1))
+        self.store.upsert_result("g1", 110, 100)
+        rows = self.store.rating_results(iso(self.now - timedelta(days=5)),
+                                         iso(self.now - timedelta(minutes=30)))
+        self.assertEqual(rows, [])
+        rows = self.store.rating_results(iso(self.now - timedelta(days=5)),
+                                         iso(self.now + timedelta(minutes=1)))
+        self.assertEqual(len(rows), 1)
+
+    def test_backfilled_result_is_visible_historically(self):
+        # 3 天前的比赛今天才回填：当时其实早已公开，回测在 2 天前应能看到
+        self._game("g2", self.now - timedelta(days=3))
+        self.store.upsert_result("g2", 101, 99)
+        rows = self.store.rating_results(iso(self.now - timedelta(days=10)),
+                                         iso(self.now - timedelta(days=2)))
+        self.assertEqual(len(rows), 1)
+
+    def test_first_seen_not_overwritten_on_refresh(self):
+        self._game("g3", self.now - timedelta(hours=1))
+        self.store.upsert_result("g3", 90, 80)
+        fs = self.store.con.execute("SELECT first_seen FROM results").fetchone()[0]
+        self.store.upsert_result("g3", 91, 80)               # 比分修正
+        row = self.store.con.execute("SELECT * FROM results").fetchone()
+        self.assertEqual(row["first_seen"], fs)
+        self.assertEqual(row["score_home"], 91)
+
+    def test_news_requires_fetched_before_as_of(self):
+        pub = iso(self.now - timedelta(hours=5))               # 5 小时前发布，刚刚才抓到
+        self.store.add_news_items([{"published_at": pub, "title": "t", "text": "x",
+                                   "link": "L", "team": "BOS"}], iso(self.now))
+        since = iso(self.now - timedelta(days=1))
+        teams = ("BOS", "NYK")
+        # as_of 在抓取之前：虽然新闻已"发布"，当时库里并没有它
+        self.assertEqual(self.store.news_for_teams(teams, iso(self.now - timedelta(hours=1)),
+                                                   since), [])
+        self.assertEqual(len(self.store.news_for_teams(teams, iso(self.now + timedelta(hours=1)),
+                                                       since)), 1)
+
+    def test_injury_rows_append_only(self):
+        row = {"game_date": "2026-11-06", "matchup": "A@B", "team": "Boston Celtics",
+               "player": "X Y", "status": "Out", "reason": "knee"}
+        self.assertEqual(self.store.add_injury_rows("2026-11-05T22:00:00+00:00", [row], "T1"), 1)
+        self.assertEqual(self.store.add_injury_rows("2026-11-05T22:00:00+00:00", [row], "T2"), 0)
+        fa = self.store.con.execute("SELECT fetched_at FROM injury_reports").fetchone()[0]
+        self.assertEqual(fa, "T1")                           # 保留最早的抓取时间
+
+    def test_old_schema_is_migrated(self):
+        path = tmpdb("old.sqlite")
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE results(game_id TEXT PRIMARY KEY, score_home REAL, "
+                    "score_away REAL, updated_at TEXT)")
+        con.execute("INSERT INTO results VALUES('old',1,2,'x')")
+        con.commit()
+        con.close()
+        s = Store(path)
+        cols = [r[1] for r in s.con.execute("PRAGMA table_info(results)")]
+        self.assertIn("first_seen", cols)
+        self.assertEqual(s.con.execute("SELECT COUNT(*) FROM results").fetchone()[0], 1)
+        s.close()
+
+
+class TestMergeDb(unittest.TestCase):
+    def test_merge(self):
+        a, b = tmpdb("local.sqlite"), tmpdb("cloud.sqlite")
+        la, cb = Store(a), Store(b)
+        old = iso(datetime(2026, 11, 5, 12, tzinfo=UTC))
+        new = iso(datetime(2026, 11, 6, 12, tzinfo=UTC))
+        la.upsert_game("g1", old, "BOS", "NYK", None, None, "pre", None)
+        cb.upsert_game("g1", old, "BOS", "NYK", None, None, "post", None)
+        cb.con.execute("UPDATE games SET updated_at=? WHERE game_id='g1'", (new,))
+        cb.con.execute("UPDATE games SET updated_at=? WHERE game_id='g1'", (new,))
+        cb.con.commit()
+        la.con.execute("UPDATE games SET updated_at=? WHERE game_id='g1'", (old,))
+        la.con.commit()
+        cb.add_market_quote("g1", "draftkings", new, spread_line=-3.5)
+        cb.set_meta("injmiss:2026-11-05_01_00PM", "miss")
+        cb.set_meta("streak:games", "9")                      # 云端告警状态不应被搬运
+        cb.set_meta("last_collect", "cloud")
+        la.set_meta("last_collect", "local")
+        la.close()
+        cb.close()
+
+        merge_db.merge(b, a)
+        merge_db.merge(b, a)                                   # 幂等
+
+        s = Store(a, readonly=True)
+        self.assertEqual(s.game_by_id("g1")["status"], "post")           # 较新的一方为准
+        self.assertEqual(s.con.execute("SELECT COUNT(*) FROM market_quotes").fetchone()[0], 1)
+        self.assertEqual(s.meta("injmiss:2026-11-05_01_00PM"), "miss")
+        self.assertIsNone(s.meta("streak:games"))
+        self.assertEqual(s.meta("last_collect"), "local")
+        s.close()
+
+
+class TestGrading(unittest.TestCase):
+    def test_outcome(self):
+        self.assertEqual(grading._outcome("moneyline", "home", 100, 90, 0, 0), "win")
+        self.assertEqual(grading._outcome("spread", "home", 100, 97, -3, 0), "push")
+        self.assertEqual(grading._outcome("spread", "away", 100, 99, -3, 0), "win")
+        self.assertEqual(grading._outcome("total", "over", 110, 110, 0, 220), "push")
+        self.assertEqual(grading._outcome("total", "under", 100, 100, 0, 220), "win")
+
+    def test_no_duplicate_bets_across_reruns(self):
+        import json
+        store = Store(tmpdb("nba.sqlite"))
+        tip = datetime.now(UTC) - timedelta(days=1)
+        store.upsert_game("g9", iso(tip), "BOS", "NYK", None, None, "post", None)
+        store.upsert_result("g9", 110, 100)
+        for t in (tip - timedelta(hours=20), tip - timedelta(hours=3)):
+            store.add_market_quote("g9", "draftkings", iso(t), spread_line=-4.5, total_line=215.5,
+                                   home_odds=1.5, away_odds=2.6)
+        bet = {"market": "moneyline", "pick": "home", "odds": 1.5, "kelly_stake_frac": 0.02}
+        for hours_before in (20, 3):          # 同一场被分析两次（不同 as_of）
+            as_of = iso(tip - timedelta(hours=hours_before) + timedelta(minutes=1))
+            grading.record_prediction("g9", as_of, json.dumps({"bets": [bet], "prediction": {}}))
+        graded = grading.grade_pending(store)
+        con = grading.analysis_db()
+        n = con.execute("SELECT COUNT(*) FROM bet_ledger WHERE game_id='g9'").fetchone()[0]
+        con.close()
+        self.assertEqual(graded, 1)
+        self.assertEqual(n, 1)
+        self.assertEqual(grading.grade_pending(store), 0)      # 再跑一遍也不新增
+        store.close()
+
+
+class TestCollector(unittest.TestCase):
+    def setUp(self):
+        for k in collector.STATS:
+            collector.STATS[k] = 0
+        collector.LAST_ERR.clear()
+
+    def test_summary_parse_error_does_not_abort_round(self):
+        store = Store(tmpdb("nba.sqlite"))
+        now = datetime.now(UTC)
+        for gid in ("a", "b"):
+            store.upsert_game(gid, iso(now + timedelta(hours=3)), "BOS", "NYK", None, None,
+                              "pre", None)
+        calls = []
+
+        def fake_summary(gid):
+            calls.append(gid)
+            return {"id": gid}
+
+        def fake_market(s):
+            if s["id"] == "a":
+                raise ValueError("boom")
+            return None
+
+        with mock.patch.object(espn, "fetch_summary", fake_summary), \
+                mock.patch.object(espn, "parse_market", fake_market), \
+                mock.patch("time.sleep"):
+            collector.cmd_summaries(store)
+        self.assertEqual(sorted(calls), ["a", "b"])            # 第二场照常处理
+        self.assertEqual(collector.STATS["summaries"], 1)      # 失败计入告警连击
+        store.close()
+
+    def test_crashing_step_is_isolated_and_reported(self):
+        path = tmpdb("nba.sqlite")
+        ran = []
+        with mock.patch.object(collector, "cmd_games", side_effect=RuntimeError("x")), \
+                mock.patch.object(collector, "cmd_results", lambda *a, **k: ran.append("results")), \
+                mock.patch.object(collector, "cmd_summaries", lambda *a, **k: ran.append("summaries")), \
+                mock.patch.object(collector, "cmd_injuries", lambda *a, **k: ran.append("injuries")), \
+                mock.patch.object(collector, "cmd_news", lambda *a, **k: ran.append("news")), \
+                mock.patch("sys.argv", ["collector.py", "all", "--db", path]):
+            with self.assertRaises(SystemExit):
+                collector.main()
+        self.assertEqual(ran, ["results", "summaries", "injuries", "news"])   # 其余步骤照跑
+        s = Store(path)
+        self.assertIsNotNone(s.meta("last_collect"))                          # 心跳仍记录
+        self.assertEqual(s.meta("streak:games"), "1")                         # 崩溃计入连击
+        s.close()
+
+    def test_injury_reports_not_refetched_once_ingested(self):
+        store = Store(tmpdb("nba.sqlite"))
+        et = datetime(2026, 11, 5, 23, 0, tzinfo=util.ET)
+        row = {"game_date": "2026-11-05", "matchup": "A@B", "team": "Boston Celtics",
+               "player": "X Y", "status": "Out", "reason": "knee"}
+        fetches = []
+
+        def fake_fetch(url):
+            fetches.append(url)
+            return b"pdf"
+
+        with mock.patch.object(collector, "et_now", return_value=et), \
+                mock.patch.object(collector.injpdf, "fetch_pdf", fake_fetch), \
+                mock.patch.object(collector.injpdf, "parse_pdf", return_value=[row]):
+            collector.cmd_injuries(store)
+            first = len(fetches)
+            collector.cmd_injuries(store)
+        self.assertGreater(first, 0)
+        self.assertEqual(len(fetches), first)                  # 第二轮不再重复下载
+        store.close()
+
+    def test_zero_row_pdf_counts_as_failure_and_is_retried(self):
+        store = Store(tmpdb("nba.sqlite"))
+        et = datetime(2026, 11, 5, 14, 0, tzinfo=util.ET)      # 只有 01_00PM 一份候选(今天)+昨天
+        with mock.patch.object(collector, "et_now", return_value=et), \
+                mock.patch.object(collector.injpdf, "fetch_pdf", return_value=b"pdf"), \
+                mock.patch.object(collector.injpdf, "parse_pdf", return_value=[]):
+            collector.cmd_injuries(store)
+        self.assertGreater(collector.STATS["injuries"], 0)
+        self.assertIsNone(store.meta("injok:2026-11-05_01_00PM"))
+        store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

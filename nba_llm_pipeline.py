@@ -69,7 +69,7 @@ def _load_dotenv() -> None:
                     value = value[1:-1]
                 elif " #" in value:                       # 未加引号时的行内注释
                     value = value.split(" #", 1)[0].strip()
-                if key and key not in os.environ:
+                if key and not os.environ.get(key):             # 空串视为未设置
                     os.environ[key] = value
         break
 
