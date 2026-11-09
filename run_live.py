@@ -46,7 +46,8 @@ from nba_data.provider import MarketDataMissing, StoreProvider
 from nba_data.ratings import NotEnoughData, PowerRatingsBaseline
 from nba_data.report import render_game_report
 from nba_data.store import Store
-from nba_data.util import in_et, parse_iso, utc_iso
+from nba_data.teams import TEAMS
+from nba_data.util import in_et, parse_iso, season_start_iso, utc_iso
 
 # 仅在 --fake-market 时注入的演示盘口（数据链路验证用，非真实行情）
 FAKE_MARKET = {"open_spread_line": -5.5, "spread_line": -4.5, "open_total": 226.5,
@@ -289,6 +290,15 @@ def _run(args: argparse.Namespace) -> int:
         try:
             result = pipe.run_snapshot(llm, provider, baseline, game, now)
             result["model_weight"] = args.model_weight   # 存档点时权重，便于分时代归因
+            try:
+                from nba_data.injury_value import value_diff
+                result["injury_value_diff"] = value_diff(
+                    store.con, game.home, game.away,
+                    TEAMS[game.home]["full"], TEAMS[game.away]["full"],
+                    in_et(game.tipoff).strftime("%Y-%m-%d"),
+                    utc_iso(now), season_start_iso(now))
+            except Exception:
+                result["injury_value_diff"] = None       # 记录失败不影响分析
         except MarketDataMissing:
             print("  -> skipped: no market data (use --fake-market to test plumbing)\n")
             continue

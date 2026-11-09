@@ -235,6 +235,42 @@ class TestEspnParsing(unittest.TestCase):
                          [("Star A", 34.0, 25.0), ("Only Min", 8.0, None)])
 
 
+class TestInjuryValue(unittest.TestCase):
+    def test_value_diff_weights_missing_scoring(self):
+        import json
+        store = Store(tmpdb("nba.sqlite"))
+        season_start = "2026-10-20T00:00:00+00:00"
+        t0 = datetime.now(UTC) - timedelta(days=5)
+        # Star A（BOS）三场 20/10/15 分 → 场均 15；无数据的缺阵者按替补默认 2.0
+        for gid, pts in (("p1", 20.0), ("p2", 10.0), ("p3", 15.0)):
+            store.upsert_game(gid, util.utc_iso(t0 - timedelta(days=1)), "BOS", "NYK",
+                              None, None, "post", None)
+            store.add_player_games(gid, [{"team": "BOS", "player": "Star A",
+                                          "minutes": 30.0, "points": pts}])
+        store.add_injury_rows("2026-11-09T18:00:00+00:00",
+                              [{"game_date": "2026-11-10", "matchup": "NYK@BOS",
+                                "team": "Boston Celtics", "player": "Star A",
+                                "status": "Out", "reason": "ankle"},
+                               {"game_date": "2026-11-10", "matchup": "NYK@BOS",
+                                "team": "New York Knicks", "player": "Role C",
+                                "status": "Out", "reason": "illness"}],
+                              util.utc_iso(t0))
+        from nba_data.injury_value import value_diff
+        vd = value_diff(store.con, "BOS", "NYK", "Boston Celtics", "New York Knicks",
+                        "2026-11-10", "2026-11-09T19:00:00+00:00", season_start)
+        store.close()
+        self.assertAlmostEqual(vd, 15.0 - 2.0, places=6)
+
+    def test_value_diff_none_without_injury_data(self):
+        store = Store(tmpdb("nba.sqlite"))
+        from nba_data.injury_value import value_diff
+        vd = value_diff(store.con, "BOS", "NYK", "Boston Celtics", "New York Knicks",
+                        "2026-11-10", "2026-11-09T19:00:00+00:00",
+                        "2026-10-20T00:00:00+00:00")
+        store.close()
+        self.assertIsNone(vd)
+
+
 class TestGrading(unittest.TestCase):
     def test_outcome(self):
         self.assertEqual(grading._outcome("moneyline", "home", 100, 90, 0, 0), "win")
