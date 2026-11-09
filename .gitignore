@@ -21,3 +21,4 @@ ledger.csv
 reports/
 run_live.lock
 dashboard/
+scripts/injury_coeff_sample.json
