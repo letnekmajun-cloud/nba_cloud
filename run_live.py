@@ -212,8 +212,9 @@ def args_acc():
     ap.add_argument("--game-id", help="只处理指定 ESPN event id")
     ap.add_argument("--baseline", choices=["ratings", "market"], default="ratings",
                     help="ratings=独立评级基线（真实观点）；market=去水盘口占位")
-    ap.add_argument("--model-weight", type=float, default=0.7,
-                    help="融合时模型权重（0-1；ratings 基线的独立观点占主导。占位值，回测后拟合）")
+    ap.add_argument("--model-weight", type=float, default=0.55,
+                    help="融合时模型权重（0-1；市场占 1-w。2026-11-09 起由 0.7 调至 0.55："
+                         "账本显示模型 edge 未兑现，向市场倾斜）")
     ap.add_argument("--fake-llm", action="store_true", help="显式使用 FakeLLM（仅链路验证，非真实预测）；不加则配置不全时报空")
     ap.add_argument("--fake-market", action="store_true",
                     help="盘口缺失时注入演示盘口（链路验证用）")
@@ -287,6 +288,7 @@ def _run(args: argparse.Namespace) -> int:
 
         try:
             result = pipe.run_snapshot(llm, provider, baseline, game, now)
+            result["model_weight"] = args.model_weight   # 存档点时权重，便于分时代归因
         except MarketDataMissing:
             print("  -> skipped: no market data (use --fake-market to test plumbing)\n")
             continue
