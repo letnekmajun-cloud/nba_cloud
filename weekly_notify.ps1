@@ -1,4 +1,4 @@
-# 周度复盘弹窗（每周一 17:00 触发，daily_kickoff 之后）。
+﻿# 周度复盘弹窗（每周一 17:00 触发，daily_kickoff 之后）。
 # 本文件必须存为 UTF-8 with BOM（PowerShell 5.1 要求）。
 
 $ErrorActionPreference = "Continue"
