@@ -115,7 +115,11 @@ SHRINK_K = 0.5                         # LLM 修正的收缩系数（回测拟�
 W = {"p": 0.3, "spread": 0.3, "total": 0.3}              # 模型相对市场的权重（回测拟合）
 PLATT_A, PLATT_B = 1.0, 0.0            # Platt 校准参数（回测拟合，默认恒等）
 EDGE_THRESHOLD = 0.03                  # 与去水盘口的最小概率差
-KELLY_FRACTION = 0.25
+# 分市场门槛（回测 2026-11-09，25 场 walk-forward）：独赢市场 Brier 市场 0.139 vs
+# 模型 0.207 且账本 ML 价值注 21 注 ROI -73% —— 模型对胜率的判断无独立信息，
+# 1.0 = 停用独赢价值注；让分/大小维持 3pp 继续积累数据
+MARKET_EDGE_THRESHOLD = {"moneyline": 1.0, "spread": 0.03, "total": 0.03}
+KELLY_FRACTION = 0.125                 # 回测显示现策略负期望， quarter→eighth Kelly 降速
 DEFAULT_ODDS = 1.909                   # -110 的十进制赔率
 
 # 示意值！必须用你自己的「官方状态 → 实际出战」历史数据替换。
@@ -623,7 +627,7 @@ def _two_way_bets(market_name: str, p_a: float, name_a: str, odds_a: float,
     bets = []
     for name, p, pm, odds in ((name_a, p_a, pm_a, odds_a), (name_b, 1 - p_a, pm_b, odds_b)):
         edge, stake = p - pm, kelly(p, odds)
-        if edge >= EDGE_THRESHOLD and stake > 0:
+        if edge >= MARKET_EDGE_THRESHOLD.get(market_name, EDGE_THRESHOLD) and stake > 0:
             bets.append({"market": market_name, "pick": name, "model_p": round(p, 4),
                          "market_p": round(pm, 4), "edge": round(edge, 4), "odds": odds,
                          "kelly_stake_frac": round(stake, 4)})

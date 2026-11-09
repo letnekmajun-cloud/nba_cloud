@@ -212,9 +212,9 @@ def args_acc():
     ap.add_argument("--game-id", help="只处理指定 ESPN event id")
     ap.add_argument("--baseline", choices=["ratings", "market"], default="ratings",
                     help="ratings=独立评级基线（真实观点）；market=去水盘口占位")
-    ap.add_argument("--model-weight", type=float, default=0.55,
-                    help="融合时模型权重（0-1；市场占 1-w。2026-11-09 起由 0.7 调至 0.55："
-                         "账本显示模型 edge 未兑现，向市场倾斜）")
+    ap.add_argument("--model-weight", type=float, default=0.30,
+                    help="融合时模型权重（0-1；市场占 1-w。2026-11-09 回测：Brier 随模型"
+                         "权重单调变差，取管线原默认 0.30；账本另有分市场门槛约束）")
     ap.add_argument("--fake-llm", action="store_true", help="显式使用 FakeLLM（仅链路验证，非真实预测）；不加则配置不全时报空")
     ap.add_argument("--fake-market", action="store_true",
                     help="盘口缺失时注入演示盘口（链路验证用）")
