@@ -83,6 +83,14 @@ CREATE TABLE IF NOT EXISTS game_details(
   injuries_json  TEXT,            -- ESPN summary 伤病兜底（JSON 数组）
   PRIMARY KEY(game_id, fetched_at));
 
+CREATE TABLE IF NOT EXISTS player_games(
+  game_id  TEXT NOT NULL,
+  team     TEXT NOT NULL,        -- ESPN tricode
+  player   TEXT NOT NULL,
+  minutes  REAL,
+  points   REAL,
+  PRIMARY KEY(game_id, team, player));
+
 CREATE TABLE IF NOT EXISTS results(
   game_id    TEXT PRIMARY KEY,    -- 已完赛比赛（status=post）的最终比分
   score_home REAL, score_away REAL,
@@ -194,6 +202,15 @@ class Store:
             "INSERT OR REPLACE INTO game_details(game_id, fetched_at, officials, injuries_json) "
             "VALUES(?,?,?,?)", (game_id, fetched_at, officials, injuries_json))
         self.con.commit()
+
+    def add_player_games(self, game_id: str, rows: list[dict]) -> int:
+        before = self.con.total_changes
+        self.con.executemany(
+            """INSERT OR IGNORE INTO player_games(game_id, team, player, minutes, points)
+               VALUES(?,?,?,?,?)""",
+            [(game_id, r["team"], r["player"], r["minutes"], r["points"]) for r in rows])
+        self.con.commit()
+        return self.con.total_changes - before
 
     def upsert_result(self, game_id: str, score_home: float, score_away: float) -> None:
         now_dt = datetime.now(UTC)

@@ -32,7 +32,8 @@ from nba_data.store import Store
 from nba_data.util import et_now, parse_iso, utc_iso
 
 # 本轮各源真实失败计数（网络错误/解析异常才算；"未发布/无数据"不算）
-STATS: dict[str, int] = {"games": 0, "results": 0, "summaries": 0, "injuries": 0, "news": 0}
+STATS: dict[str, int] = {"games": 0, "results": 0, "summaries": 0, "injuries": 0,
+                         "news": 0, "boxscores": 0}
 LAST_ERR: dict[str, str] = {}
 BDL_RECENT_DAYS = 3          # BDL 只对最近几天兜底/校验（免费档限速，旧日期没必要）
 
@@ -185,6 +186,34 @@ def cmd_injuries(store: Store) -> None:
     print(f"injuries: ingested {found} report(s)")
 
 
+def cmd_boxscores(store: Store, days: int = 6) -> None:
+    """完赛比赛的球员单场数据（boxscore）——球员价值模型的原料。
+    幂等：只抓 player_games 里还没有的比赛（按 espn_date 倒查 N 天）。"""
+    et = et_now()
+    since = (et - timedelta(days=days)).strftime("%Y-%m-%d")
+    rows = store.con.execute(
+        """SELECT g.game_id FROM games g JOIN results r ON r.game_id = g.game_id
+           WHERE g.espn_date >= ? AND g.game_id NOT IN
+                 (SELECT DISTINCT game_id FROM player_games)""", (since,)).fetchall()
+    print(f"boxscores: {len(rows)} game(s) to fetch")
+    n_rows = 0
+    for r in rows:
+        try:
+            s = espn.fetch_summary(r["game_id"])
+        except Exception as e:
+            _fail("boxscores", f"boxscores: {r['game_id']} fetch fail: {type(e).__name__} {e}")
+            continue
+        try:
+            parsed = espn.parse_boxscore(s)
+        except Exception as e:
+            _fail("boxscores", f"boxscores: {r['game_id']} parse fail: {type(e).__name__} {e}")
+            continue
+        if parsed:
+            n_rows += store.add_player_games(r["game_id"], parsed)
+        time.sleep(0.4)
+    print(f"boxscores: {n_rows} player line(s) added")
+
+
 def cmd_news(store: Store, hours: int = 48) -> None:
     now = _now()
     teams = store.upcoming_teams(utc_iso(now), utc_iso(now + timedelta(hours=hours)))
@@ -242,7 +271,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["games", "results", "summaries", "injuries", "news",
-                                    "all", "status"])
+                                    "boxscores", "all", "status"])
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
     ap.add_argument("--results-days", type=int, default=3,
                     help="results 命令回填的天数（首次建仓用 --results-days 45）")
@@ -257,6 +286,7 @@ def main() -> None:
         steps = [
             ("games", lambda: cmd_games(store)),
             ("results", lambda: cmd_results(store, days=args.results_days)),
+            ("boxscores", lambda: cmd_boxscores(store, days=max(args.results_days, 6))),
             ("summaries", lambda: cmd_summaries(store)),
             ("injuries", lambda: cmd_injuries(store)),
             ("news", lambda: cmd_news(store)),

@@ -208,6 +208,40 @@ def parse_injuries_fallback(summary: dict) -> list[dict]:
     return out
 
 
+def parse_boxscore(summary: dict) -> list[dict]:
+    """完赛 summary 的球员单场数据 -> [{team, player, minutes, points}]。
+    DNP/解析不出的行 minutes/points 记 None（行保留）。"""
+    out = []
+    for block in (summary.get("boxscore") or {}).get("players") or []:
+        tri = (block.get("team") or {}).get("abbreviation")
+        for stat in block.get("statistics") or []:
+            labels = stat.get("labels") or []
+            try:
+                i_min, i_pts = labels.index("MIN"), labels.index("PTS")
+            except ValueError:
+                continue
+            for a in stat.get("athletes") or []:
+                stats = a.get("stats") or []
+                if len(stats) <= max(i_min, i_pts):
+                    continue
+                name = (a.get("athlete") or {}).get("displayName")
+                if not name:
+                    continue
+
+                def _f(x):
+                    try:
+                        return float(x)
+                    except (TypeError, ValueError):
+                        return None
+
+                minutes, points = _f(stats[i_min]), _f(stats[i_pts])
+                if minutes is None and points is None:
+                    continue
+                out.append({"team": tri, "player": name,
+                            "minutes": minutes, "points": points})
+    return out
+
+
 def parse_news(articles: list[dict], team: str) -> list[dict]:
     items = []
     for a in articles:
