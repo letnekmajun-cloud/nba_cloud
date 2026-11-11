@@ -10,10 +10,26 @@ from __future__ import annotations
 from nba_llm_pipeline import devig_two_way
 
 from .teams import TEAMS
-from .util import in_et
+from .util import in_et, parse_iso
 
 PICK_ZH = {"home": "主队", "away": "客队", "over": "大分", "under": "小分"}
 MKT_ZH = {"moneyline": "独赢", "spread": "让分", "total": "大小分"}
+
+_BJ = None
+
+
+def _bj(iso: str | None) -> str:
+    """ISO 时刻 -> 北京时间文本；解析失败返回原串。"""
+    global _BJ
+    if _BJ is None:
+        from datetime import timedelta, timezone
+        _BJ = timezone(timedelta(hours=8))
+    if not iso:
+        return "—"
+    try:
+        return parse_iso(iso).astimezone(_BJ).strftime("%m-%d %H:%M")
+    except (ValueError, TypeError):
+        return str(iso)
 
 
 def _team(tc: str) -> str:
@@ -33,6 +49,20 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
 
     lines.append(f"## {_team(away)} @ {_team(home)}")
     lines.append(f"- 开赛（ET）：{in_et(game.tipoff):%m-%d %H:%M}｜场次 {game.game_id}")
+
+    # ---- 数据时点（最后的数据时间） ----
+    ts_bits = []
+    if market and (market.get("move_log") or []):
+        ts_bits.append(f"盘口报价 {market['move_log'][-1]['time']}（ET，本场最新）")
+    dt_ts = meta.get("data_ts") or {}
+    if dt_ts.get("injuries"):
+        ts_bits.append(f"伤停报告 {_bj(dt_ts['injuries'])}（北京）")
+    if dt_ts.get("quotes"):
+        ts_bits.append(f"盘口快照 {_bj(dt_ts['quotes'])}（北京）")
+    if dt_ts.get("last_collect"):
+        ts_bits.append(f"采集心跳 {_bj(dt_ts['last_collect'])}（北京）")
+    if ts_bits:
+        lines.append(f"- 数据截至：{'｜'.join(ts_bits)}")
 
     # ---- 模型的独立观点 ----
     lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")

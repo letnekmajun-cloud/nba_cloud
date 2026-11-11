@@ -243,6 +243,15 @@ def _run(args: argparse.Namespace) -> int:
     baseline, baseline_label = pick_baseline(store, args.baseline, now, args.model_weight)
     meta = {"baseline": baseline_label, "model_weight": args.model_weight,
             "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
+    try:
+        lc = store.con.execute(
+            "SELECT value FROM meta WHERE key='last_collect'").fetchone()
+        mk_ts = store.con.execute("SELECT MAX(fetched_at) FROM market_quotes").fetchone()[0]
+        inj_ts = store.con.execute("SELECT MAX(report_ts) FROM injury_reports").fetchone()[0]
+        meta["data_ts"] = {"last_collect": lc[0] if lc else None,
+                           "quotes": mk_ts, "injuries": inj_ts}
+    except Exception:
+        pass                                        # 数据时点缺失不阻塞分析
 
     window_end = analysis_window_end(now)
     if args.hours is not None:          # --hours 只能收窄，不能越过规则上限
