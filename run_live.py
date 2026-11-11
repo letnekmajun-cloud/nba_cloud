@@ -227,6 +227,18 @@ def args_acc():
     return ap.parse_args()
 
 
+def _data_ts(store) -> dict:
+    """数据时点快照（写进每份报告的「数据截至」行）。"""
+    try:
+        lc = store.con.execute(
+            "SELECT value FROM meta WHERE key='last_collect'").fetchone()
+        mk_ts = store.con.execute("SELECT MAX(fetched_at) FROM market_quotes").fetchone()[0]
+        inj_ts = store.con.execute("SELECT MAX(report_ts) FROM injury_reports").fetchone()[0]
+        return {"last_collect": lc[0] if lc else None, "quotes": mk_ts, "injuries": inj_ts}
+    except Exception:
+        return {}
+
+
 def _run(args: argparse.Namespace) -> int:
     """返回进程退出码：0 正常；2 = LLM 配置不全（已写"分析为空"报告，未产生任何预测）。"""
     now = datetime.now(timezone.utc)
@@ -241,17 +253,8 @@ def _run(args: argparse.Namespace) -> int:
     store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
     provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
     baseline, baseline_label = pick_baseline(store, args.baseline, now, args.model_weight)
-    meta = {"baseline": baseline_label, "model_weight": args.model_weight,
-            "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
-    try:
-        lc = store.con.execute(
-            "SELECT value FROM meta WHERE key='last_collect'").fetchone()
-        mk_ts = store.con.execute("SELECT MAX(fetched_at) FROM market_quotes").fetchone()[0]
-        inj_ts = store.con.execute("SELECT MAX(report_ts) FROM injury_reports").fetchone()[0]
-        meta["data_ts"] = {"last_collect": lc[0] if lc else None,
-                           "quotes": mk_ts, "injuries": inj_ts}
-    except Exception:
-        pass                                        # 数据时点缺失不阻塞分析
+    meta_base = {"baseline": baseline_label, "model_weight": args.model_weight,
+                 "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
 
     window_end = analysis_window_end(now)
     if args.hours is not None:          # --hours 只能收窄，不能越过规则上限
@@ -280,6 +283,10 @@ def _run(args: argparse.Namespace) -> int:
         scope = f"single game (--game-id), {scope}"
     print(f"{len(rows)} game(s) to process ({scope})\n")
     for r in rows:
+        # 每场用自己的处理时刻取数：轮到谁就用当时最新的伤停报告/盘口（不使用未来数据）
+        now = datetime.now(timezone.utc)
+        meta = dict(meta_base)
+        meta["data_ts"] = _data_ts(store)
         game = pipe.Game(game_id=r["game_id"], home=r["home"], away=r["away"],
                          tipoff=parse_iso(r["tipoff_utc"]))
         # 数据可用性预检
