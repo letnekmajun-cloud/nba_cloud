@@ -8,7 +8,7 @@
 # Remove:  schtasks /delete /tn nba_collect /f
 
 schtasks /create /tn nba_collect /tr "C:\nba_forecast\run_collect.bat" `
-    /sc minute /mo 30 /st 00:00 /f | Out-Null
+    /sc minute /mo 20 /st 00:00 /f | Out-Null
 
 $task = Get-ScheduledTask -TaskName nba_collect
 $settings = $task.Settings
