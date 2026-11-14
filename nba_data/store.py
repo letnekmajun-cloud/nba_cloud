@@ -83,12 +83,22 @@ CREATE TABLE IF NOT EXISTS game_details(
   injuries_json  TEXT,            -- ESPN summary 伤病兜底（JSON 数组）
   PRIMARY KEY(game_id, fetched_at));
 
+CREATE TABLE IF NOT EXISTS game_lineups_raw(
+  game_id     TEXT PRIMARY KEY,   -- 临场阵容原始捕获（结构待真实样本后解析）
+  fetched_at  TEXT,
+  lineups_json TEXT);
+
 CREATE TABLE IF NOT EXISTS player_games(
   game_id  TEXT NOT NULL,
   team     TEXT NOT NULL,        -- ESPN tricode
   player   TEXT NOT NULL,
   minutes  REAL,
   points   REAL,
+  fgm      REAL,                 -- 投中（使用率/效率因子原料）
+  fga      REAL,                 -- 出手
+  ftm      REAL,
+  fta      REAL,
+  tov      REAL,                 -- 失误
   PRIMARY KEY(game_id, team, player));
 
 CREATE TABLE IF NOT EXISTS results(
@@ -122,6 +132,9 @@ class Store:
         """老库平滑升级（只加列，不动已有数据）。"""
         if "first_seen" not in self._cols("results"):
             self.con.execute("ALTER TABLE results ADD COLUMN first_seen TEXT")
+        if "fga" not in self._cols("player_games"):
+            for col in ("fgm", "fga", "ftm", "fta", "tov"):
+                self.con.execute(f"ALTER TABLE player_games ADD COLUMN {col} REAL")
 
     def _cols(self, table: str) -> list[str]:
         return [r[1] for r in self.con.execute(f"PRAGMA table_info({table})")]
@@ -206,9 +219,12 @@ class Store:
     def add_player_games(self, game_id: str, rows: list[dict]) -> int:
         before = self.con.total_changes
         self.con.executemany(
-            """INSERT OR IGNORE INTO player_games(game_id, team, player, minutes, points)
-               VALUES(?,?,?,?,?)""",
-            [(game_id, r["team"], r["player"], r["minutes"], r["points"]) for r in rows])
+            """INSERT OR IGNORE INTO player_games(game_id, team, player, minutes, points,
+                   fgm, fga, ftm, fta, tov)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            [(game_id, r["team"], r["player"], r["minutes"], r["points"],
+              r.get("fgm"), r.get("fga"), r.get("ftm"), r.get("fta"), r.get("tov"))
+             for r in rows])
         self.con.commit()
         return self.con.total_changes - before
 

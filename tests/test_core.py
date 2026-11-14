@@ -224,15 +224,24 @@ class TestEspnParsing(unittest.TestCase):
     def test_parse_boxscore(self):
         s = {"boxscore": {"players": [
             {"team": {"abbreviation": "BOS"}, "statistics": [
-                {"labels": ["MIN", "PTS", "REB"],
+                {"labels": ["MIN", "PTS", "FG", "FT", "TO", "REB"],
                  "athletes": [
-                     {"athlete": {"displayName": "Star A"}, "stats": ["34", "25", "7"]},
-                     {"athlete": {"displayName": "Bench B"}, "stats": ["--", "--", "--"]},
-                     {"athlete": {"displayName": "Only Min"}, "stats": ["8", "--", "1"]},
+                     {"athlete": {"displayName": "Star A"},
+                      "stats": ["34", "25", "9-18", "5-6", "2", "7"]},
+                     {"athlete": {"displayName": "Bench B"},
+                      "stats": ["--", "--", "--", "--", "--", "--"]},
+                     {"athlete": {"displayName": "Only Min"},
+                      "stats": ["8", "--", "0-1", "--", "1", "1"]},
                  ]}]}]}}
         out = espn.parse_boxscore(s)
         self.assertEqual([(r["player"], r["minutes"], r["points"]) for r in out],
                          [("Star A", 34.0, 25.0), ("Only Min", 8.0, None)])
+        star = out[0]
+        self.assertEqual((star["fgm"], star["fga"], star["ftm"], star["fta"], star["tov"]),
+                         (9.0, 18.0, 5.0, 6.0, 2.0))
+        only_min = out[1]
+        self.assertEqual((only_min["fgm"], only_min["fga"], only_min["fta"], only_min["tov"]),
+                         (0.0, 1.0, None, 1.0))
 
 
 class TestInjuryValue(unittest.TestCase):

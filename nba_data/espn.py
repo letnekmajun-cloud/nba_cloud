@@ -209,36 +209,51 @@ def parse_injuries_fallback(summary: dict) -> list[dict]:
 
 
 def parse_boxscore(summary: dict) -> list[dict]:
-    """完赛 summary 的球员单场数据 -> [{team, player, minutes, points}]。
-    DNP/解析不出的行 minutes/points 记 None（行保留）。"""
+    """完赛 summary 的球员单场数据 -> [{team, player, minutes, points,
+    fgm, fga, ftm, fta, tov}]（使用率因子原料）。DNP 行 minutes/points 记 None。"""
+
+    def _f(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+
+    def _pair(x):
+        parts = str(x).split("-")
+        if len(parts) != 2:
+            return None, None
+        return _f(parts[0]), _f(parts[1])
+
     out = []
     for block in (summary.get("boxscore") or {}).get("players") or []:
         tri = (block.get("team") or {}).get("abbreviation")
         for stat in block.get("statistics") or []:
             labels = stat.get("labels") or []
-            try:
-                i_min, i_pts = labels.index("MIN"), labels.index("PTS")
-            except ValueError:
+
+            def _idx(name):
+                return labels.index(name) if name in labels else None
+
+            i_min, i_pts = _idx("MIN"), _idx("PTS")
+            if i_min is None or i_pts is None:
                 continue
+            i_fg, i_ft, i_to = _idx("FG"), _idx("FT"), _idx("TO")
             for a in stat.get("athletes") or []:
                 stats = a.get("stats") or []
-                if len(stats) <= max(i_min, i_pts):
+                need = [v for v in (i_min, i_pts, i_fg, i_ft, i_to) if v is not None]
+                if len(stats) <= max(need):
                     continue
                 name = (a.get("athlete") or {}).get("displayName")
                 if not name:
                     continue
-
-                def _f(x):
-                    try:
-                        return float(x)
-                    except (TypeError, ValueError):
-                        return None
-
+                fgm, fga = _pair(stats[i_fg]) if i_fg is not None else (None, None)
+                ftm, fta = _pair(stats[i_ft]) if i_ft is not None else (None, None)
                 minutes, points = _f(stats[i_min]), _f(stats[i_pts])
-                if minutes is None and points is None:
+                if minutes is None and points is None and fga is None:
                     continue
                 out.append({"team": tri, "player": name,
-                            "minutes": minutes, "points": points})
+                            "minutes": minutes, "points": points,
+                            "fgm": fgm, "fga": fga, "ftm": ftm, "fta": fta,
+                            "tov": _f(stats[i_to]) if i_to is not None else None})
     return out
 
 

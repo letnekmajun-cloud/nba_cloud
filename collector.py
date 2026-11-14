@@ -214,6 +214,39 @@ def cmd_boxscores(store: Store, days: int = 6) -> None:
     print(f"boxscores: {n_rows} player line(s) added")
 
 
+def cmd_lineups(store: Store, hours: int = 4) -> None:
+    """临场先发阵容捕获：开赛 N 小时内的 pre 比赛，summary 一旦出现 lineups
+    就存原始 JSON（结构待真实样本后解析）。每比赛只抓一次。"""
+    now = _now()
+    rows = store.con.execute(
+        """SELECT g.game_id, g.tipoff_utc FROM games g
+           WHERE g.status='pre' AND g.tipoff_utc BETWEEN ? AND ?
+             AND g.game_id NOT IN (SELECT game_id FROM game_lineups_raw)
+           ORDER BY g.tipoff_utc""",
+        (utc_iso(now), utc_iso(now + timedelta(hours=hours)))).fetchall()
+    if not rows:
+        return
+    print(f"lineups: {len(rows)} pre-game(s) in the {hours}h window")
+    found = 0
+    for r in rows:
+        try:
+            s = espn.fetch_summary(r["game_id"])
+        except Exception as e:
+            _fail("lineups", f"lineups: {r['game_id']} fetch fail: {type(e).__name__} {e}")
+            continue
+        lu = s.get("lineups")
+        if not lu:
+            continue                        # 阵容尚未公布，下轮再试（不缓存空结果）
+        store.con.execute(
+            "INSERT OR REPLACE INTO game_lineups_raw(game_id, fetched_at, lineups_json) "
+            "VALUES(?,?,?)",
+            (r["game_id"], utc_iso(now), json.dumps(lu, ensure_ascii=False)))
+        store.con.commit()
+        found += 1
+        print(f"  lineups captured: {r['game_id']} ({r['tipoff_utc'][:16]})")
+    print(f"lineups: {found} captured")
+
+
 def cmd_news(store: Store, hours: int = 48) -> None:
     now = _now()
     teams = store.upcoming_teams(utc_iso(now), utc_iso(now + timedelta(hours=hours)))
@@ -271,7 +304,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["games", "results", "summaries", "injuries", "news",
-                                    "boxscores", "all", "status"])
+                                    "boxscores", "lineups", "all", "status"])
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
     ap.add_argument("--results-days", type=int, default=3,
                     help="results 命令回填的天数（首次建仓用 --results-days 45）")
@@ -288,6 +321,7 @@ def main() -> None:
             ("results", lambda: cmd_results(store, days=args.results_days)),
             ("boxscores", lambda: cmd_boxscores(store, days=max(args.results_days, 6))),
             ("summaries", lambda: cmd_summaries(store)),
+            ("lineups", lambda: cmd_lineups(store)),
             ("injuries", lambda: cmd_injuries(store)),
             ("news", lambda: cmd_news(store)),
         ]
