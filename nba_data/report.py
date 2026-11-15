@@ -66,6 +66,9 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
     if result.get("move_blocked"):
         lines.append(f"- ⚠️ **盘口异动 {result['move_blocked']:.1f} 分（开盘→当前）**：市场已因"
                      f"未知信息重定价而模型不可见，本场下注已跳过——分歧不可信")
+    if result.get("divergence_blocked"):
+        lines.append(f"- ⚠️ **独立模型与市场分歧 {result['divergence_blocked']:.1f} 分**："
+                     f"超出模型可信范围（信息集外的重定价或评级噪声），本场下注已跳过")
 
     # ---- 模型的独立观点 ----
     lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")
@@ -86,7 +89,7 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
         open_txt = ""
         if mv:
             o = mv[0]
-            open_txt = f"（本地首次快照 {o['time']}：让分 {o['spread']} / 总分 {o['total']}）"
+            open_txt = f"（本地首次快照 {o['time']} ET：让分 {o['spread']} / 总分 {o['total']}）"
         lines.append("### 二、市场行情（让分/独赢为主队视角，负数=主队让分；去水后即庄家的公平概率）")
         lines.append(f"- 报价：让分线 **{market['spread_line']:+.1f}**、"
                      f"总分线 {market['total_line']}、"
@@ -161,7 +164,7 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
     # ---- 下注建议 ----
     lines.append("### 五、下注建议"
                  "（edge=模型概率-去水市场概率，需 ≥3% 才入选；Kelly 仓位=模型优势×赔率的"
-                 "四分之一，仅为建议比例；赔率 3.0 = 每 100 份本金回收 300）")
+                 "八分之一，仅为建议比例；赔率 3.0 = 每 100 份本金回收 300）")
     if not bets:
         lines.append("- 今天这一场**没有入选**：不改动观点就不下注（由模型与市场的分歧大小决定）")
     for i, b in enumerate(bets, 1):

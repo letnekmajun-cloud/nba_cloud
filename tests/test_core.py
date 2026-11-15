@@ -254,6 +254,14 @@ class TestBigMoveGuard(unittest.TestCase):
         self.assertIsNone(run_live._big_move_points({"spread_line": -4.5}))
         self.assertIsNone(run_live._big_move_points(None))
 
+    def test_independent_divergence_points(self):
+        # DAL@CLE 第二轮实证：独立 +1.7 vs 市场线 -8.5 → 分歧 10.2
+        self.assertAlmostEqual(run_live._independent_divergence_points(1.7, 8.5),
+                               10.2, places=6)
+        self.assertAlmostEqual(run_live._independent_divergence_points(10.5, -15.5),
+                               5.0, places=6)
+        self.assertIsNone(run_live._independent_divergence_points(None, -15.5))
+
 
 class TestInjuryValue(unittest.TestCase):
     def test_value_diff_weights_missing_scoring(self):

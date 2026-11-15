@@ -246,7 +246,15 @@ def _big_move_points(mk) -> float | None:
     return abs(-mk["spread_line"] - (-mk["open_spread_line"]))
 
 
-BIG_MOVE_POINTS = 4.0   # 盘口重定价达到该幅度即视为出现模型看不见的信息
+def _independent_divergence_points(ind_margin, spread_line) -> float | None:
+    """独立模型净胜 vs 市场线（主队净胜分空间）的分歧绝对值。"""
+    if ind_margin is None or spread_line is None:
+        return None
+    return abs(ind_margin - (-spread_line))
+
+
+BIG_MOVE_POINTS = 4.0     # 盘口重定价达到该幅度即视为出现模型看不见的信息
+DIVERGENCE_POINTS = 5.0   # 独立模型与市场分歧达到该幅度即视为模型在此局不可信
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -343,6 +351,17 @@ def _run(args: argparse.Namespace) -> int:
                       f"重定价而模型不可见，跳过本场 {len(result['bets'])} 条价值注")
             result["bets"] = []
             result["move_blocked"] = round(mv, 1)
+        # 独立分歧护栏：独立模型与市场线分歧过大（评级盲区，或市场已知信息
+        # 未入模）——此时的"edge"是模型无知的副产品，跳过本场价值注
+        ind_div = _independent_divergence_points(
+            (result.get("baseline") or {}).get("spread_mean"),
+            mk.get("spread_line") if mk else None)
+        if ind_div is not None and ind_div >= DIVERGENCE_POINTS:
+            if result.get("bets"):
+                print(f"  ⚠️ 独立模型与市场分歧 {ind_div:.1f} 分 ≥{DIVERGENCE_POINTS:.0f}："
+                      f"模型在此局缺乏可信度，跳过本场 {len(result['bets'])} 条价值注")
+            result["bets"] = []
+            result["divergence_blocked"] = round(ind_div, 1)
         if not args.no_save:
             with open(args.out, "a", encoding="utf-8") as f:
                 f.write(json.dumps(result, ensure_ascii=False) + "\n")
