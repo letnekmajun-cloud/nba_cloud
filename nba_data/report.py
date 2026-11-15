@@ -105,8 +105,28 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
     else:
         adj = pred.get("adjustments", {})
         if all(abs(v) < 1e-9 for v in adj.values()):
-            lines.append("- **全程零修正**：B 模型 5 次采样均认为市场已把已知信息消化干净，"
-                         "没有需要叠加的因素（这是克制，不是空转）")
+            reasons = [x for x in (agg.get("reasons") or []) if x]
+
+            def _cls(t):
+                for k in ("已验证消化", "信息不足", "无相关因素"):
+                    if t and t.startswith(k):
+                        return k
+                return None
+
+            classes = [_cls(x) for x in reasons]
+            if "信息不足" in classes:
+                lines.append("- ⚠️ **零修正（信息不足）**：B 模型缺少可判断的关键输入——"
+                             "这是数据盲区，不是对市场效率的验证，本场观点可信度降低")
+                for x in reasons:
+                    if x and x.startswith("信息不足"):
+                        lines.append(f"  - {x}")
+            elif classes and all(c == "已验证消化" for c in classes):
+                lines.append("- **零修正（已验证消化）**：B 模型确认市场已消化已知信息，"
+                             "无需叠加因素（有输入证据支撑）")
+            elif classes and all(c == "无相关因素" for c in classes):
+                lines.append("- **零修正（无相关因素）**：双方确无可影响出场与节奏的因素")
+            else:
+                lines.append("- **全程零修正**（B 模型未按三分类给出原因，按信息不足处理）")
         else:
             for k, v in adj.items():
                 if abs(v) <= 1e-9:
@@ -126,12 +146,16 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
 
     if mkt_margin is not None:
         diff = (pred.get("margin_mean", 0) or 0) - mkt_margin
+        ind_diff = (base.get("spread_mean", 0) or 0) - mkt_margin
         if abs(diff) < 1:
-            line = "模型与市场的让分观点基本一致（差距 <1 分）"
+            line = "融合观点与市场的让分判断基本一致（差距 <1 分）"
         elif diff > 0:
-            line = f"模型比市场更看好主队约 **{diff:.1f} 分**"
+            line = f"融合观点比市场更看好主队约 **{diff:.1f} 分**"
         else:
-            line = f"市场比模型更看好主队约 **{abs(diff):.1f} 分**（模型可能漏掉了市场已知的情报，警惕亏损来源）"
+            line = f"市场比融合观点更看好主队约 **{abs(diff):.1f} 分**"
+        line += f"｜独立模型 vs 市场：{ind_diff:+.1f} 分"
+        if abs(ind_diff - diff) >= 2:
+            line += "（独立分歧大部分已被市场权重稀释）"
         lines.append(f"- 一句话：{line}")
 
     # ---- 下注建议 ----

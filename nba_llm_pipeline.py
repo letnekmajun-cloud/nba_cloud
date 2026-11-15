@@ -208,7 +208,7 @@ SYSTEM_A = """你是 NBA 赛前信息抽取器。你只做信息抽取，不做�
 SYSTEM_B = """你是 NBA 赛前分析师，职责是审查量化模型的输出，判断是否需要小幅修正。
 
 原则：
-1. 量化基线和市场盘口是你的锚点。默认输出"不调整"（factors 为空，并在 no_adjustment_reason 写明原因）。
+1. 量化基线和市场盘口是你的锚点。默认输出"不调整"（factors 为空）。零修正时 no_adjustment_reason 必须以三种类别前缀之一开头并给出依据：「已验证消化：」引用输入中的具体证据（哪条新闻/盘口移动说明已定价）；「信息不足：」列出缺失的关键输入（如"无伤停报告""无首发信息"）；「无相关因素：」双方确无影响出场与节奏的因素。禁止笼统地写"市场已消化"而无证据。
 2. 市场已消化的信息不要重复计入：若某条新闻发布后盘口已移动到位，则 priced_in=true。
 3. 出战概率和上场时间的直接影响已由量化基线计算，不要再计入。只考虑基线未覆盖、且市场可能尚未完全反映的因素：阵容重组导致的节奏变化、教练对出场时间的明确限制、对位风格、动机。
 4. 盘口异动规则：若市场让分线相对开盘（open_spread_line 与当前 spread_line 之差）移动 ≥2 分，而 <injury_report>/<news>/<extracted_features> 中找不到能解释该移动的原因（无新伤停、轮休、复出的消息），这本身是强信号——市场知道你的输入之外的信息。此时必须跟随移动方向修正（affects=spread，direction=移动方向），建议幅度 = 移动幅度的 0.3~0.5 倍（硬上限仍适用），factors 记一条 description 含"盘口异动无可见原因"的因子，priced_in=false。注意与原则 2 的边界：原则 2 针对"有可识别原因"的移动（已 priced in，不重复计）；本条针对"无可识别原因"的移动（模型盲区，必须跟随，否则模型残余观点会与市场重定价对抗）。
@@ -661,6 +661,7 @@ def run_snapshot(llm: LLM, provider: DataProvider, baseline_model: BaselineModel
     base = baseline_model.predict(game, facts, as_of)                  # ④ 用新的出战概率重算基线
     samples = review(llm, game, as_of, base, market, facts, context)   # ⑤
     adj, diag = aggregate(samples)                                     # ⑥
+    diag["reasons"] = [s.no_adjustment_reason for s in samples]        # 零修正审计：逐采样原因
     pred = combine(base, adj, market)
     bets = decide(pred, market)                                        # ⑦
     return {"game_id": game.game_id, "as_of": as_of.isoformat(), "baseline": asdict(base),

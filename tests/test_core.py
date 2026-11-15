@@ -372,6 +372,27 @@ class TestGrading(unittest.TestCase):
         self.assertEqual(rows[0]["as_of"], "2026-11-05T10:00:00+00:00")
         self.assertEqual(rows[0]["strategy"], "value")
 
+    def test_weekly_three_way_accuracy(self):
+        import json
+        store = Store(tmpdb("nba.sqlite"))
+        tip = datetime.now(UTC) - timedelta(days=1)
+        store.upsert_game("g7", iso(tip), "BOS", "NYK", None, None, "post", None)
+        store.upsert_result("g7", 110, 100)                    # 主队赢
+        t = tip - timedelta(hours=3)
+        store.add_market_quote("g7", "draftkings", iso(t), spread_line=-4.5,
+                               total_line=215.5, home_odds=1.5, away_odds=2.6)
+        bet = {"market": "moneyline", "pick": "home", "odds": 1.5,
+               "kelly_stake_frac": 0.02, "model_p": 0.6, "market_p": 0.55}
+        pred = {"home_win_prob": 0.58, "p_home_cover": 0.55, "p_over": 0.5}
+        as_of = iso(t + timedelta(minutes=1))
+        grading.record_prediction("g7", as_of, json.dumps({"bets": [bet], "prediction": pred}))
+        grading.grade_pending(store)
+        text = grading.weekly_report_text()
+        store.close()
+        self.assertIn("三方准确率", text)
+        self.assertIn("融合(当前系统)", text)
+        self.assertIn("判定", text)
+
 
 class TestCollector(unittest.TestCase):
     def setUp(self):

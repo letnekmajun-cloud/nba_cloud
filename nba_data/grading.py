@@ -274,6 +274,57 @@ def weekly_report_text() -> str:
                            "risked": ts["risked"]})
     table("策略对比", strat_rows)
 
+    # ---- 三方准确率（价值注）：独立模型 vs 市场 vs 融合 ----
+    briers = {}
+    tri = {"ind": [], "mkt": [], "fuse": []}
+    for r in con.execute("""SELECT l.market, l.pick, l.outcome, p.machine_json
+                            FROM bet_ledger l JOIN predictions p
+                              ON p.game_id=l.game_id AND p.as_of=l.as_of
+                            WHERE l.strategy='value'"""):
+        try:
+            mj = json.loads(r["machine_json"])
+            bet = next(b for b in (mj.get("bets") or [])
+                       if b.get("market") == r["market"] and b.get("pick") == r["pick"])
+            pred_d = mj.get("prediction") or {}
+            side = 1.0 if r["outcome"] == "win" else 0.0
+            ind = None
+            if r["market"] == "moneyline":
+                hp = pred_d.get("home_win_prob")
+                ind = hp if r["pick"] == "home" else (1 - hp if hp is not None else None)
+            elif r["market"] == "spread":
+                pc = pred_d.get("p_home_cover")
+                ind = pc if r["pick"] == "home" else (1 - pc if pc is not None else None)
+            elif r["market"] == "total":
+                po = pred_d.get("p_over")
+                ind = po if r["pick"] == "over" else (1 - po if po is not None else None)
+            if ind is None or bet.get("model_p") is None or bet.get("market_p") is None:
+                continue
+            tri["ind"].append((ind, side))
+            tri["mkt"].append((bet["market_p"], side))
+            tri["fuse"].append((bet["model_p"], side))
+        except (ValueError, KeyError, StopIteration):
+            continue
+
+    def _brier(ps):
+        return sum((p - s) ** 2 for p, s in ps) / len(ps) if ps else None
+
+    if tri["fuse"]:
+        lines.append("\n### 三方准确率（价值注 Brier，越低越准）")
+        lines.append("| 口径 | 注数 | Brier |")
+        lines.append("|---|---|---|")
+        for label, key in (("独立模型(纯实力)", "ind"), ("市场(去水)", "mkt"),
+                           ("融合(当前系统)", "fuse")):
+            b = _brier(tri[key])
+            if b is not None:
+                briers[key] = b
+                lines.append(f"| {label} | {len(tri[key])} | {b:.4f} |")
+        if "fuse" in briers and "mkt" in briers:
+            delta = briers["fuse"] - briers["mkt"]
+            verdict = ("融合优于纯市场" if delta < -0.002
+                       else "融合与纯市场相当" if abs(delta) <= 0.002
+                       else "融合劣于纯市场（独立观点在稀释后仍在拖累）")
+            lines.append(f"\n> 判定：{verdict}（Δ={delta:+.4f}）。此表是融合权重校准的依据。")
+
     t = _totals(con, "value")   # 样本量警告按价值注账本计
     weeks = [{"label": f"{r['wk']} 周", "n": r["n"], "units": r["units"], "risked": r["risked"]}
              for r in con.execute(
