@@ -666,6 +666,7 @@ def run_snapshot(llm: LLM, provider: DataProvider, baseline_model: BaselineModel
     bets = decide(pred, market)                                        # ⑦
     return {"game_id": game.game_id, "as_of": as_of.isoformat(), "baseline": asdict(base),
             "prediction": asdict(pred), "aggregation": diag, "bets": bets,
+            "extracted_features": facts.model_dump(),
             "conflicts": facts.conflicts, "data_gaps": facts.data_gaps}
 
 
