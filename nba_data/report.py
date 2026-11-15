@@ -72,11 +72,12 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
     if result.get("bettable") is not None:
         if result["bettable"]:
             lines.append(f"- 投注时点：✅ 距开赛 {result['hours_to_tipoff']:.1f} 小时，"
-                         f"在体彩「前一夜下注」窗口内（注意：比赛日报告与尾盘移动发生在下注之后）")
+                         f"体彩「前一夜下注」窗口内（注意：比赛日报告与尾盘移动发生在下注之后）")
         else:
-            lines.append(f"- 投注时点：⚠️ 距开赛仅 {result['hours_to_tipoff']:.1f} 小时，"
-                         f"**已过体彩下注时段——本场为复盘样本，不构成投注信号**"
-                         f"（比赛日报告与尾盘移动已发生，数据与本轮观点仅供验证模型）")
+            lines.append(f"- 投注时点：ℹ️ 距开赛 {result['hours_to_tipoff']:.1f} 小时，"
+                         f"体彩窗口已过，但预测市场（Polymarket 等）仍可交易——"
+                         f"本场为**临场样本**：已包含比赛日伤病报告与尾盘移动，"
+                         f"信息量大于前一夜版本，适用于临场渠道")
 
     # ---- 模型的独立观点 ----
     lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")
