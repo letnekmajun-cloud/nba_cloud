@@ -39,7 +39,7 @@ $heartNote = if ($lastLine) { "OK  $lastLine" }
              else { "unknown  没有读到心跳（首次开机属正常，30 分钟后自动出现）" }
 
 $now = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-$msg = "开机例行完成（$now）`n`n① 云端同步：$syncNote`n`n② 采集自检：$heartNote`n`n③ 近期预测战绩：$recordLine`n`n④ 每晚 20:00 自动分析，报告届时会再次弹窗提醒。`n`n⑤ 数据面板已刷新：dashboard\index.html（或双击 run_dashboard.bat 查看）"
+$msg = "开机例行完成（$now）`n`n① 云端同步：$syncNote`n`n② 采集自检：$heartNote`n`n③ 近期预测战绩：$recordLine`n`n④ 每天凌晨 05:52 自动分析，报告届时会再次弹窗提醒。`n`n⑤ 数据面板已刷新：dashboard\index.html（或双击 run_dashboard.bat 查看）"
 # 消息由包装脚本的 stdout 重定向进 logs\kickoff.log，这里不再重复写文件
 Write-Output $msg
 Show-Popup $msg "NBA 预测系统 · 开机例行"

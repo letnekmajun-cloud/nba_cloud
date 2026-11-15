@@ -20,11 +20,11 @@ $settings.ExecutionTimeLimit = 'PT1H'         # hung instance auto-killed after 
                                               # otherwise it blocks all future firings
 Set-ScheduledTask -TaskName nba_collect -Settings $settings | Out-Null
 
-# ---- nba_analyze: daily 19:52 local, run run_live.py (window auto-set by Beijing-time rule) ----
-# StartWhenAvailable only (no WakeToRun): if the PC was asleep at 19:52 the
+# ---- nba_analyze: daily 05:52 local, run run_live.py (window auto-set by Beijing-time rule) ----
+# StartWhenAvailable only (no WakeToRun): if the PC was asleep at 05:52 the
 # analysis runs at next wake instead of waking hardware to spend LLM money.
 schtasks /create /tn nba_analyze /tr "C:\nba_forecast\run_analyze.bat" `
-    /sc daily /st 19:52 /f | Out-Null
+    /sc daily /st 05:52 /f | Out-Null
 
 $task2 = Get-ScheduledTask -TaskName nba_analyze
 $settings2 = $task2.Settings
