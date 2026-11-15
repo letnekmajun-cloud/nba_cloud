@@ -69,6 +69,14 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
     if result.get("divergence_blocked"):
         lines.append(f"- ⚠️ **独立模型与市场分歧 {result['divergence_blocked']:.1f} 分**："
                      f"超出模型可信范围（信息集外的重定价或评级噪声），本场下注已跳过")
+    if result.get("bettable") is not None:
+        if result["bettable"]:
+            lines.append(f"- 投注时点：✅ 距开赛 {result['hours_to_tipoff']:.1f} 小时，"
+                         f"在体彩「前一夜下注」窗口内（注意：比赛日报告与尾盘移动发生在下注之后）")
+        else:
+            lines.append(f"- 投注时点：⚠️ 距开赛仅 {result['hours_to_tipoff']:.1f} 小时，"
+                         f"**已过体彩下注时段——本场为复盘样本，不构成投注信号**"
+                         f"（比赛日报告与尾盘移动已发生，数据与本轮观点仅供验证模型）")
 
     # ---- 模型的独立观点 ----
     lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")

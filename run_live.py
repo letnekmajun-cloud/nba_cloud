@@ -362,6 +362,12 @@ def _run(args: argparse.Namespace) -> int:
                       f"模型在此局缺乏可信度，跳过本场 {len(result['bets'])} 条价值注")
             result["bets"] = []
             result["divergence_blocked"] = round(ind_div, 1)
+        # 体彩时点标记：距开赛 >= 6h 的分析才可能落在"前一夜下注窗口"内；
+        # 更晚的补跑分析是复盘样本，不构成投注信号（比赛日报告/尾盘移动
+        # 都发生在下注之后）
+        hours_to_tip = (game.tipoff - now).total_seconds() / 3600
+        result["bettable"] = hours_to_tip >= 6.0
+        result["hours_to_tipoff"] = round(hours_to_tip, 1)
         if not args.no_save:
             with open(args.out, "a", encoding="utf-8") as f:
                 f.write(json.dumps(result, ensure_ascii=False) + "\n")
