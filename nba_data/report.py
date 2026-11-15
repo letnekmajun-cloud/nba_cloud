@@ -63,6 +63,9 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
         ts_bits.append(f"采集心跳 {_bj(dt_ts['last_collect'])}（北京）")
     if ts_bits:
         lines.append(f"- 数据截至：{'｜'.join(ts_bits)}")
+    if result.get("move_blocked"):
+        lines.append(f"- ⚠️ **盘口异动 {result['move_blocked']:.1f} 分（开盘→当前）**：市场已因"
+                     f"未知信息重定价而模型不可见，本场下注已跳过——分歧不可信")
 
     # ---- 模型的独立观点 ----
     lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")

@@ -17,6 +17,7 @@ _TMP = tempfile.mkdtemp(prefix="nba_test_")
 os.environ["NBA_ANALYSIS_DB"] = os.path.join(_TMP, "analysis.sqlite")
 
 import collector  # noqa: E402
+import run_live  # noqa: E402
 from nba_data import dashboard, espn, grading, merge_db, util  # noqa: E402
 from nba_data.store import Store  # noqa: E402
 
@@ -242,6 +243,16 @@ class TestEspnParsing(unittest.TestCase):
         only_min = out[1]
         self.assertEqual((only_min["fgm"], only_min["fga"], only_min["fta"], only_min["tov"]),
                          (0.0, 1.0, None, 1.0))
+
+
+class TestBigMoveGuard(unittest.TestCase):
+    def test_big_move_points(self):
+        self.assertAlmostEqual(run_live._big_move_points(
+            {"spread_line": 8.5, "open_spread_line": -1.5}), 10.0, places=6)
+        self.assertAlmostEqual(run_live._big_move_points(
+            {"spread_line": -4.5, "open_spread_line": -5.5}), 1.0, places=6)
+        self.assertIsNone(run_live._big_move_points({"spread_line": -4.5}))
+        self.assertIsNone(run_live._big_move_points(None))
 
 
 class TestInjuryValue(unittest.TestCase):

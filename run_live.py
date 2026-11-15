@@ -239,6 +239,16 @@ def _data_ts(store) -> dict:
         return {}
 
 
+def _big_move_points(mk) -> float | None:
+    """开市→当前的让分移动幅度（主队净胜分空间，绝对值）；无开盘参考返回 None。"""
+    if not mk or mk.get("open_spread_line") is None or mk.get("spread_line") is None:
+        return None
+    return abs(-mk["spread_line"] - (-mk["open_spread_line"]))
+
+
+BIG_MOVE_POINTS = 4.0   # 盘口重定价达到该幅度即视为出现模型看不见的信息
+
+
 def _run(args: argparse.Namespace) -> int:
     """返回进程退出码：0 正常；2 = LLM 配置不全（已写"分析为空"报告，未产生任何预测）。"""
     now = datetime.now(timezone.utc)
@@ -324,6 +334,15 @@ def _run(args: argparse.Namespace) -> int:
         except Exception as e:
             print(f"  -> FAILED: {type(e).__name__} {e}\n")
             continue
+        # 盘口异动护栏：市场相对开盘重定价达到阈值，说明出现了模型看不见的
+        # 信息（伤病/轮休等）——此时的"分歧"不可信，跳过本场价值注
+        mv = _big_move_points(mk)
+        if mv is not None and mv >= BIG_MOVE_POINTS:
+            if result.get("bets"):
+                print(f"  ⚠️ 盘口异动 {mv:.1f} 分（开盘→当前），市场已因未知信息"
+                      f"重定价而模型不可见，跳过本场 {len(result['bets'])} 条价值注")
+            result["bets"] = []
+            result["move_blocked"] = round(mv, 1)
         if not args.no_save:
             with open(args.out, "a", encoding="utf-8") as f:
                 f.write(json.dumps(result, ensure_ascii=False) + "\n")
