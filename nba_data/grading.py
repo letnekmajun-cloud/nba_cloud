@@ -275,9 +275,22 @@ def weekly_report_text() -> str:
     table("策略对比", strat_rows)
 
     # ---- 三方准确率（价值注）：独立模型 vs 市场 vs 融合 ----
+    # 注意：prediction.home_win_prob 是融合后的概率；独立模型必须取 baseline
+    # （纯实力），让分/大小还需用当时盘口线算覆盖概率——从 nba.sqlite 取线。
+    import math as _math
+
+    def _norm_cdf(x):
+        return 0.5 * (1 + _math.erf(x / _math.sqrt(2)))
+
     briers = {}
     tri = {"ind": [], "mkt": [], "fuse": []}
-    for r in con.execute("""SELECT l.market, l.pick, l.outcome, p.machine_json
+    try:
+        con.execute("ATTACH DATABASE ? AS nba",
+                    (os.getenv("NBA_DATA_DB", "nba.sqlite"),))
+    except Exception:
+        pass
+    for r in con.execute("""SELECT l.market, l.pick, l.outcome, l.game_id, l.as_of,
+                                   p.machine_json
                             FROM bet_ledger l JOIN predictions p
                               ON p.game_id=l.game_id AND p.as_of=l.as_of
                             WHERE l.strategy='value'"""):
@@ -285,21 +298,39 @@ def weekly_report_text() -> str:
             mj = json.loads(r["machine_json"])
             bet = next(b for b in (mj.get("bets") or [])
                        if b.get("market") == r["market"] and b.get("pick") == r["pick"])
-            pred_d = mj.get("prediction") or {}
+            base = mj.get("baseline") or {}
             side = 1.0 if r["outcome"] == "win" else 0.0
             ind = None
             if r["market"] == "moneyline":
-                hp = pred_d.get("home_win_prob")
+                hp = base.get("home_win_prob")
                 ind = hp if r["pick"] == "home" else (1 - hp if hp is not None else None)
             elif r["market"] == "spread":
-                pc = pred_d.get("p_home_cover")
-                ind = pc if r["pick"] == "home" else (1 - pc if pc is not None else None)
+                q = con.execute(
+                    """SELECT spread_line FROM nba.market_quotes
+                       WHERE game_id=? AND fetched_at<? ORDER BY fetched_at DESC LIMIT 1""",
+                    (r["game_id"], r["as_of"])).fetchone()
+                if q and q["spread_line"] is not None:
+                    sm = base.get("spread_mean")
+                    sd = base.get("spread_sd") or 12.0
+                    if sm is not None:
+                        phc = _norm_cdf((sm + q["spread_line"]) / sd)
+                        ind = phc if r["pick"] == "home" else 1 - phc
             elif r["market"] == "total":
-                po = pred_d.get("p_over")
-                ind = po if r["pick"] == "over" else (1 - po if po is not None else None)
-            if ind is None or bet.get("model_p") is None or bet.get("market_p") is None:
+                q = con.execute(
+                    """SELECT total_line FROM nba.market_quotes
+                       WHERE game_id=? AND fetched_at<? ORDER BY fetched_at DESC LIMIT 1""",
+                    (r["game_id"], r["as_of"])).fetchone()
+                if q and q["total_line"] is not None:
+                    tm = base.get("total_mean")
+                    tsd = base.get("total_sd") or 17.0
+                    if tm is not None:
+                        po = _norm_cdf((tm - q["total_line"]) / tsd)
+                        ind = po if r["pick"] == "over" else 1 - po
+            if bet.get("model_p") is None or bet.get("market_p") is None:
                 continue
-            tri["ind"].append((ind, side))
+            side = 1.0 if r["outcome"] == "win" else 0.0
+            if ind is not None:
+                tri["ind"].append((ind, side))       # baseline 缺失只影响独立列
             tri["mkt"].append((bet["market_p"], side))
             tri["fuse"].append((bet["model_p"], side))
         except (ValueError, KeyError, StopIteration):
