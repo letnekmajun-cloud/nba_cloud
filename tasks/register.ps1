@@ -28,7 +28,7 @@ schtasks /create /tn nba_analyze /tr "C:\nba_forecast\run_analyze.bat" `
 
 $task2 = Get-ScheduledTask -TaskName nba_analyze
 $settings2 = $task2.Settings
-$settings2.StartWhenAvailable = $true   # 错过（如睡着）在下次唤醒时补跑
+$settings2.StartWhenAvailable = $false  # 错过 06:52 不补跑（用户政策：每天最多一次）
 $settings2.WakeToRun = $false           # 不为分析唤醒硬件（省 LLM 预算）
 $settings2.DisallowStartIfOnBatteries = $false
 $settings2.StopIfGoingOnBatteries = $false

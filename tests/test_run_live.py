@@ -43,15 +43,15 @@ class TestAnalysisWindow(unittest.TestCase):
         now = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)      # 北京 20:00
         self.assertEqual(run_live.analysis_window_end(now), now + timedelta(hours=24))
 
-    def test_morning_run_stops_at_today_1400_beijing(self):
+    def test_morning_run_stops_at_today_1500_beijing(self):
         now = datetime(2026, 11, 6, 0, 0, tzinfo=timezone.utc)       # 北京 08:00
         end = run_live.analysis_window_end(now)
-        self.assertEqual(end, datetime(2026, 11, 6, 6, 0, tzinfo=timezone.utc))  # 北京 14:00
+        self.assertEqual(end, datetime(2026, 11, 6, 7, 0, tzinfo=timezone.utc))  # 北京 15:00
 
     def test_just_before_1300_boundary(self):
-        now = datetime(2026, 11, 6, 4, 59, tzinfo=timezone.utc)      # 北京 12:59 → 仅剩 61 分钟
+        now = datetime(2026, 11, 6, 4, 59, tzinfo=timezone.utc)      # 北京 12:59 → 剩 2 小时
         end = run_live.analysis_window_end(now)
-        self.assertEqual(end, datetime(2026, 11, 6, 6, 0, tzinfo=timezone.utc))
+        self.assertEqual(end, datetime(2026, 11, 6, 7, 0, tzinfo=timezone.utc))
 
     def test_hard_cap_36h(self):
         now = datetime(2026, 11, 6, 5, 0, tzinfo=timezone.utc)       # 北京 13:00 → +24h，低于 36h 顶

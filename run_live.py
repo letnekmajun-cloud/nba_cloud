@@ -7,7 +7,7 @@
   python run_live.py --hours 18 --no-save     # 试运行：只看分析，不写机器档/账本/报告文件
 
 分析窗口（北京时间硬规则，手动/定时一视同仁）：13:00-23:59 运行 → 未来 24 小时内
-开赛的比赛；0:00-12:59 运行 → 仅当天北京时间 14:00 前开赛的比赛；上限 36 小时硬顶。
+开赛的比赛；0:00-12:59 运行 → 仅当天北京时间 15:00 前开赛的比赛；上限 36 小时硬顶。
 --game-id 指定单场同样先按当前时间算窗口，开赛在窗口外直接拒绝；--hours 只能收窄。
 
 真实 LLM 的配置写在项目根目录 .env（零依赖加载，见 nba_data/dotenv.py）：
@@ -59,13 +59,13 @@ BJ = timezone(timedelta(hours=8))   # 北京时间（UTC+8，无夏令时）
 def analysis_window_end(now: datetime) -> datetime:
     """分析窗口上限（北京时间硬规则）：
     13:00-23:59 运行 → 未来 24 小时内的比赛；
-    0:00-12:59 运行 → 仅当天北京时间 14:00 前开赛的比赛；
+    0:00-12:59 运行 → 仅当天北京时间 15:00 前开赛的比赛；
     任何情况不超过 36 小时。"""
     bj_now = now.astimezone(BJ)
     if bj_now.hour >= 13:
         end = now + timedelta(hours=24)
     else:
-        end = bj_now.replace(hour=14, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        end = bj_now.replace(hour=15, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
     return min(end, now + timedelta(hours=36))
 
 
