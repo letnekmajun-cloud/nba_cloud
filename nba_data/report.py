@@ -71,13 +71,14 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
                      f"超出模型可信范围（信息集外的重定价或评级噪声），本场下注已跳过")
     if result.get("bettable") is not None:
         if result["bettable"]:
-            lines.append(f"- 投注时点：✅ 距开赛 {result['hours_to_tipoff']:.1f} 小时，"
-                         f"体彩「前一夜下注」窗口内（注意：比赛日报告与尾盘移动发生在下注之后）")
+            lines.append(f"- 投注时点：距开赛 {result['hours_to_tipoff']:.1f} 小时——"
+                         f"**前夜样本**（比赛日伤病报告与尾盘移动尚未发生）；"
+                         f"预测市场可等临场版本再下注，需提前下注的渠道以此为准")
         else:
-            lines.append(f"- 投注时点：ℹ️ 距开赛 {result['hours_to_tipoff']:.1f} 小时，"
-                         f"体彩窗口已过，但预测市场（Polymarket 等）仍可交易——"
-                         f"本场为**临场样本**：已包含比赛日伤病报告与尾盘移动，"
-                         f"信息量大于前一夜版本，适用于临场渠道")
+            lines.append(f"- 投注时点：距开赛 {result['hours_to_tipoff']:.1f} 小时——"
+                         f"**临场样本**：已含比赛日伤病报告与尾盘移动，"
+                         f"信息量大于前夜版本；适用于 Polymarket 等预测市场"
+                         f"（需提前下注的渠道此时已截止）")
 
     # ---- 模型的独立观点 ----
     lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")
