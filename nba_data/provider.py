@@ -31,6 +31,17 @@ class StoreProvider:
         home_full, away_full = TEAMS[game.home]["full"], TEAMS[game.away]["full"]
         rows = self.store.injury_rows(et_date, (home_full, away_full), utc_iso(as_of))
         lines = []
+        if rows:
+            # 版本头：让 A/B 明确看到伤停名单的发布时点（消除「无发布时间戳」盲区）
+            ed = rows[0]["report_ts"]
+            try:
+                from datetime import timezone as _tz
+                ed_bj = (parse_iso(ed).astimezone(_tz(timedelta(hours=8)))
+                         .strftime("%m-%d %H:%M"))
+                lines.append(f"[官方伤停报告 版本 {ed} UTC（北京 {ed_bj}）；"
+                             f"以下为该版本完整名单]")
+            except (ValueError, TypeError):
+                lines.append(f"[官方伤停报告 版本 {ed} UTC；以下为该版本完整名单]")
         for r in rows:
             tc = full_to_tricode(r["team"]) or r["team"]
             lines.append(f"{tc} {r['player']} - {r['status']} ({r['reason']})")

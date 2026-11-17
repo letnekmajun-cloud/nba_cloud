@@ -299,6 +299,29 @@ class TestInjuryValue(unittest.TestCase):
         self.assertIsNone(vd)
 
 
+class TestInjuryReportText(unittest.TestCase):
+    def test_injury_report_includes_edition_header(self):
+        from nba_llm_pipeline import Game
+        from nba_data.provider import StoreProvider
+        store = Store(tmpdb("nba.sqlite"))
+        tip = datetime.now(UTC) + timedelta(hours=8)
+        ed_ts = "2026-11-17T21:00:00+00:00"
+        store.upsert_game("gI", iso(tip), "BOS", "NYK", None, None, "pre", None)
+        store.add_injury_rows(ed_ts,
+                              [{"game_date": util.in_et(tip).strftime("%Y-%m-%d"),
+                                "matchup": "NYK@BOS", "team": "Boston Celtics",
+                                "player": "Star A", "status": "Out",
+                                "reason": "ankle"}], iso(tip))
+        from nba_data.provider import StoreProvider as _SP
+        text = _SP(store).injury_report(
+            Game(game_id="gI", home="BOS", away="NYK", tipoff=tip),
+            tip + timedelta(hours=1))
+        store.close()
+        self.assertIn("官方伤停报告 版本 2026-11-17T21:00", text)
+        self.assertIn("北京", text)          # 版本时间换算了北京时间
+        self.assertIn("Star A", text)        # 球员行保留
+
+
 class TestGrading(unittest.TestCase):
     def test_outcome(self):
         self.assertEqual(grading._outcome("moneyline", "home", 100, 90, 0, 0), "win")
