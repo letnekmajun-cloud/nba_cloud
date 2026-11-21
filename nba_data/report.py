@@ -70,15 +70,13 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
         lines.append(f"- ⚠️ **独立模型与市场分歧 {result['divergence_blocked']:.1f} 分**："
                      f"超出模型可信范围（信息集外的重定价或评级噪声），本场下注已跳过")
     if result.get("bettable") is not None:
+        hrs = result["hours_to_tipoff"]
         if result["bettable"]:
-            lines.append(f"- 投注时点：距开赛 {result['hours_to_tipoff']:.1f} 小时——"
-                         f"**前夜样本**（比赛日伤病报告与尾盘移动尚未发生）；"
-                         f"预测市场可等临场版本再下注，需提前下注的渠道以此为准")
+            lines.append(f"- 分析时点：距开赛 **{hrs:.1f} 小时**（前夜样本——"
+                         f"比赛日伤病报告与尾盘移动尚未发生）")
         else:
-            lines.append(f"- 投注时点：距开赛 {result['hours_to_tipoff']:.1f} 小时——"
-                         f"**临场样本**：已含比赛日伤病报告与尾盘移动，"
-                         f"信息量大于前夜版本；适用于 Polymarket 等预测市场"
-                         f"（需提前下注的渠道此时已截止）")
+            lines.append(f"- 分析时点：距开赛 **{hrs:.1f} 小时**（临场样本——"
+                         f"当日伤停报告与最新盘口已在库内，是最接近开赛信息的一版）")
 
     # ---- 模型的独立观点 ----
     lines.append(f"### 一、模型的独立观点（基线来源：{meta.get('baseline', '?')}）")
@@ -111,7 +109,11 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
     # ---- 推断首发（代码判断版；官方首发要到临场才公布） ----
     proj = result.get("projected_starters")
     if proj:
-        lines.append("### 二·五、推断首发（代码判断 · 非官方）")
+        hrs = result.get("hours_to_tipoff")
+        head = "### 二·五、推断首发（代码判断 · 非官方）"
+        if hrs is not None:
+            head = f"### 二·五、推断首发（代码判断 · 非官方；分析距开赛 {hrs:.1f} 小时）"
+        lines.append(head)
         for side, key in (("客队", "away"), ("主队", "home")):
             p = (proj or {}).get(key) or {}
             if not p.get("starters"):
@@ -120,8 +122,10 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
             extra = ""
             if p.get("unavailable"):
                 extra = f"；缺阵排除：{'、'.join(p['unavailable'][:6])}"
-            lines.append(f"- {side} {_esc(p.get('team', ''))}：{names}{extra}")
-        lines.append("  （依据历史首发率 + 官方伤停排除；官方首发通常开赛前 20-60 分钟才公布）")
+            lines.append(f"- {side} {p.get('team', '')}：{names}{extra}")
+        lines.append("  （依据历史首发率 + 官方伤停排除。官方首发通常在开赛前 20-60 分钟公布，"
+                     "而本分析的时点距开赛更早，一般来不及获取——**以本推断为准**，"
+                     "赛后按实际首发自动打分）")
 
     # ---- LLM 修正 ----
     lines.append("### 三、LLM 判断"
