@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS player_games(
   ftm      REAL,
   fta      REAL,
   tov      REAL,                 -- 失误
+  starter  INTEGER,              -- 1=首发（推断首发名单的历史依据）
   PRIMARY KEY(game_id, team, player));
 
 CREATE TABLE IF NOT EXISTS results(
@@ -135,6 +136,8 @@ class Store:
         if "fga" not in self._cols("player_games"):
             for col in ("fgm", "fga", "ftm", "fta", "tov"):
                 self.con.execute(f"ALTER TABLE player_games ADD COLUMN {col} REAL")
+        if "starter" not in self._cols("player_games"):
+            self.con.execute("ALTER TABLE player_games ADD COLUMN starter INTEGER")
 
     def _cols(self, table: str) -> list[str]:
         return [r[1] for r in self.con.execute(f"PRAGMA table_info({table})")]
@@ -220,11 +223,11 @@ class Store:
         before = self.con.total_changes
         self.con.executemany(
             """INSERT OR IGNORE INTO player_games(game_id, team, player, minutes, points,
-                   fgm, fga, ftm, fta, tov)
-               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                   fgm, fga, ftm, fta, tov, starter)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             [(game_id, r["team"], r["player"], r["minutes"], r["points"],
-              r.get("fgm"), r.get("fga"), r.get("ftm"), r.get("fta"), r.get("tov"))
-             for r in rows])
+              r.get("fgm"), r.get("fga"), r.get("ftm"), r.get("fta"), r.get("tov"),
+              r.get("starter")) for r in rows])
         self.con.commit()
         return self.con.total_changes - before
 

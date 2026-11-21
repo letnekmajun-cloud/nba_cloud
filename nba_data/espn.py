@@ -253,7 +253,8 @@ def parse_boxscore(summary: dict) -> list[dict]:
                 out.append({"team": tri, "player": name,
                             "minutes": minutes, "points": points,
                             "fgm": fgm, "fga": fga, "ftm": ftm, "fta": fta,
-                            "tov": _f(stats[i_to]) if i_to is not None else None})
+                            "tov": _f(stats[i_to]) if i_to is not None else None,
+                            "starter": 1 if a.get("starter") else 0})
     return out
 
 

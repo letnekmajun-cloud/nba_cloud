@@ -108,6 +108,21 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
         lines.append(f"- 去水后市场观点：主队胜率 **{ph * 100:.1f}%**，"
                      f"主队需要净胜 **{mkt_margin:+.1f} 分**才算过关")
 
+    # ---- 推断首发（代码判断版；官方首发要到临场才公布） ----
+    proj = result.get("projected_starters")
+    if proj:
+        lines.append("### 二·五、推断首发（代码判断 · 非官方）")
+        for side, key in (("客队", "away"), ("主队", "home")):
+            p = (proj or {}).get(key) or {}
+            if not p.get("starters"):
+                continue
+            names = "、".join(f"{x['player']}({x['rate']:.0%})" for x in p["starters"])
+            extra = ""
+            if p.get("unavailable"):
+                extra = f"；缺阵排除：{'、'.join(p['unavailable'][:6])}"
+            lines.append(f"- {side} {_esc(p.get('team', ''))}：{names}{extra}")
+        lines.append("  （依据历史首发率 + 官方伤停排除；官方首发通常开赛前 20-60 分钟才公布）")
+
     # ---- LLM 修正 ----
     lines.append("### 三、LLM 判断"
                  f"（A 抽取 {meta.get('model_a', '?')}；B 判断 {meta.get('model_b', '?')}）")

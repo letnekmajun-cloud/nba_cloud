@@ -299,6 +299,39 @@ class TestInjuryValue(unittest.TestCase):
         self.assertIsNone(vd)
 
 
+class TestLineupProjection(unittest.TestCase):
+    def test_projection_excludes_out_players_and_scores(self):
+        db = tmpdb("nba.sqlite")
+        store = Store(db)
+        # 历史比赛用固定过去日期（不与"分析时刻"相对，避免随时间漂移）
+        for i, day in enumerate(("2026-11-10", "2026-11-11", "2026-11-12")):
+            gid = f"L{i}"
+            store.upsert_game(gid, f"{day}T00:30:00+00:00", "BOS", "NYK",
+                              None, None, "post", None)
+            store.add_player_games(gid, [
+                {"team": "BOS", "player": "Star A", "minutes": 34, "points": 20, "starter": 1},
+                {"team": "BOS", "player": "Star B", "minutes": 32, "points": 15, "starter": 1},
+                {"team": "BOS", "player": "Bench C", "minutes": 18, "points": 6, "starter": 0},
+            ])
+        # 官方报告：Star A 缺阵
+        store.add_injury_rows("2026-11-17T21:00:00+00:00",
+                              [{"game_date": "2026-11-18", "matchup": "NYK@BOS",
+                                "team": "Boston Celtics", "player": "Star A",
+                                "status": "Out", "reason": "ankle"}],
+                              "2026-11-17T21:05:00+00:00")
+        from nba_data.lineup import projected_starters, score_projection
+        proj = projected_starters(store.con, "BOS", "Boston Celtics", "2026-11-18",
+                                  "2026-11-18T00:00:00+00:00", "2026-10-20T00:00:00+00:00")
+        store.close()
+        names = [p["player"] for p in proj["starters"]]
+        self.assertNotIn("Star A", names)          # Out 被排除
+        self.assertIn("Star B", names)
+        self.assertIn("Star A", proj["unavailable"])
+        sc = score_projection(["Star B", "X", "Y", "Z", "W"], ["Star B", "Star C"])
+        self.assertEqual(sc["hit"], 1)
+        self.assertAlmostEqual(sc["rate"], 0.5)
+
+
 class TestInjuryReportText(unittest.TestCase):
     def test_injury_report_includes_edition_header(self):
         from nba_llm_pipeline import Game

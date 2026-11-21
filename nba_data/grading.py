@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS bet_ledger(
   score_home REAL, score_away REAL, graded_at TEXT, mode TEXT,
   strategy TEXT NOT NULL DEFAULT 'value',
   PRIMARY KEY(game_id, as_of, market, pick, strategy));
+
+CREATE TABLE IF NOT EXISTS lineup_scores(
+  game_id TEXT NOT NULL, as_of TEXT NOT NULL, team TEXT NOT NULL,
+  hit INTEGER, total INTEGER, rate REAL, graded_at TEXT,
+  PRIMARY KEY(game_id, as_of, team));
 """
 
 
@@ -203,6 +208,28 @@ def grade_pending(store) -> int:
                     graded += cur.rowcount
         except (KeyError, ValueError, TypeError):
             continue                            # 对照注数据不完整：跳过，不影响主账本
+        # 首发推断打分：用同场 player_games 的实际首发（boxscore starter 标记）
+        try:
+            proj = r.get("projected_starters") or {}
+            for side in ("home", "away"):
+                p = proj.get(side) or {}
+                projected = [x["player"] for x in (p.get("starters") or [])]
+                team = p.get("team")
+                if not projected or not team:
+                    continue
+                actual = [x[0] for x in store.con.execute(
+                    "SELECT player FROM player_games WHERE game_id=? AND team=? "
+                    "AND starter=1", (p["game_id"], team)).fetchall()]
+                if not actual:
+                    continue                    # boxscore 尚未入库，留待下一轮
+                hit = len(set(actual) & set(projected))
+                con.execute(
+                    "INSERT OR REPLACE INTO lineup_scores(game_id, as_of, team, hit, "
+                    "total, rate, graded_at) VALUES(?,?,?,?,?,?,?)",
+                    (p["game_id"], p["as_of"], team, hit, len(projected),
+                     round(hit / len(projected), 3), utc_iso(datetime.now(UTC))))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass
     con.commit()
     con.close()
     return graded
@@ -355,6 +382,17 @@ def weekly_report_text() -> str:
                        else "融合与纯市场相当" if abs(delta) <= 0.002
                        else "融合劣于纯市场（独立观点在稀释后仍在拖累）")
             lines.append(f"\n> 判定：{verdict}（Δ={delta:+.4f}）。此表是融合权重校准的依据。")
+
+    # ---- 推断首发命中率（赛后用 boxscore 实际首发打分） ----
+    ls = con.execute("""SELECT COUNT(*) n, SUM(hit) h, SUM(total) t,
+                               MIN(rate) lo, MAX(rate) hi
+                        FROM lineup_scores""").fetchone()
+    if ls and ls["n"]:
+        avg = (ls["h"] or 0) / (ls["t"] or 1)
+        lines.append("\n### 推断首发命中率（赛后打分）")
+        lines.append(f"- 已评分 {ls['n']} 队次：平均命中 **{avg:.1%}**"
+                     f"（单场区间 {ls['lo']:.0%}–{ls['hi']:.0%}）")
+        lines.append("- 依据：分析时刻的历史首发率 + 官方伤停排除 vs boxscore 实际首发")
 
     t = _totals(con, "value")   # 样本量警告按价值注账本计
     weeks = [{"label": f"{r['wk']} 周", "n": r["n"], "units": r["units"], "risked": r["risked"]}

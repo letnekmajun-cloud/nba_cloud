@@ -333,6 +333,11 @@ def _run(args: argparse.Namespace) -> int:
                     utc_iso(now), season_start_iso(now))
             except Exception:
                 result["injury_value_diff"] = None       # 记录失败不影响分析
+            try:
+                result["projected_starters"] = provider.context(game, now).get(
+                    "projected_starters")
+            except Exception:
+                result["projected_starters"] = None
         except MarketDataMissing:
             print("  -> skipped: no market data (use --fake-market to test plumbing)\n")
             continue

@@ -137,4 +137,22 @@ class StoreProvider:
             except ValueError:
                 pass
         ctx["officials"] = officials
+
+        # 推断首发（代码判断版；官方 lineups 要到临场才公布）→ 进 B 的输入
+        try:
+            from datetime import timedelta as _td
+
+            from .lineup import projected_starters
+            from .util import season_start_iso
+            et_date = in_et(game.tipoff).date().isoformat()
+            season_start = season_start_iso(cutoff)
+            ctx["projected_starters"] = {
+                side: projected_starters(
+                    self.store.con, getattr(game, side),
+                    TEAMS[getattr(game, side)]["full"], et_date,
+                    cutoff_iso, season_start)
+                for side in ("home", "away")
+            }
+        except Exception:
+            pass
         return ctx
