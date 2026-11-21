@@ -353,7 +353,10 @@ class LLMClient:
                 f"未设置模型 ID（{PROVIDER_PREFIX}_MODEL_A / {PROVIDER_PREFIX}_MODEL_B）")
         for i in range(self.retries):
             try:
-                print(f"[llm] {model} 第 {i + 1}/{self.retries} 次尝试…", flush=True)
+                if i == 0:
+                    print(f"[llm] {model} 请求…", flush=True)
+                else:
+                    print(f"[llm] {model} 重试 {i}/{self.retries - 1}…", flush=True)
                 t0 = time.perf_counter()
                 out = self._call(model, messages, temperature)
                 print(f"[llm] 完成，耗时 {time.perf_counter() - t0:.0f}s，"
@@ -551,11 +554,13 @@ def review(llm: LLM, game: Game, as_of: datetime, base: Baseline, market: dict,
            facts: FactsA, context: dict) -> list[ReviewB]:
     user = build_user_b(base, market, facts, context)
     out: list[ReviewB] = []
-    for _ in range(N_SAMPLES_B):        # 顺序采样；需要提速可改线程池，注意限流
+    for i in range(N_SAMPLES_B):        # 顺序采样；需要提速可改线程池，注意限流
+        print(f"[B] 采样 {i + 1}/{N_SAMPLES_B}", flush=True)
         try:
             out.append(call_json(llm, MODEL_B, SYSTEM_B, user, ReviewB, TEMP_B,
                                  stage="B", game_id=game.game_id, as_of=as_of))
         except SchemaError:             # 只容忍"内容不合规"；调用失败（401/403/网络…）照常上抛
+            print(f"[B] 采样 {i + 1} 输出不合规，作废", flush=True)
             continue
     return out
 
