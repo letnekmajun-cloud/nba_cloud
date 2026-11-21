@@ -136,34 +136,21 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
         lines.append("- 结论：样本不足时保守起见不做任何修正")
     else:
         adj = pred.get("adjustments", {})
+        reasons = [x for x in (agg.get("reasons") or []) if x]
         if all(abs(v) < 1e-9 for v in adj.values()):
-            reasons = [x for x in (agg.get("reasons") or []) if x]
-
-            def _cls(t):
-                for k in ("已验证消化", "信息不足", "无相关因素"):
-                    if t and t.startswith(k):
-                        return k
-                return None
-
-            classes = [_cls(x) for x in reasons]
-            if "信息不足" in classes:
-                lines.append("- ⚠️ **零修正（信息不足）**：B 模型缺少可判断的关键输入——"
-                             "这是数据盲区，不是对市场效率的验证，本场观点可信度降低")
+            if reasons:
+                lines.append("- **不调整**（B 的判断依据）：")
                 for x in reasons:
-                    if x and x.startswith("信息不足"):
-                        lines.append(f"  - {x}")
-            elif classes and all(c == "已验证消化" for c in classes):
-                lines.append("- **零修正（已验证消化）**：B 模型确认市场已消化已知信息，"
-                             "无需叠加因素（有输入证据支撑）")
-            elif classes and all(c == "无相关因素" for c in classes):
-                lines.append("- **零修正（无相关因素）**：双方确无可影响出场与节奏的因素")
+                    lines.append(f"  - {x}")
             else:
-                lines.append("- **全程零修正**（B 模型未按三分类给出原因，按信息不足处理）")
+                lines.append("- **不调整**（B 未提供判断依据——本轮记录不完整）")
         else:
             for k, v in adj.items():
                 if abs(v) <= 1e-9:
                     continue
                 lines.append(f"- 修正 {k}: {v:+.2f}")
+            if reasons:
+                lines.append(f"- B 的判断依据：{reasons[0]}")
     if conflicts:
         lines.append(f"- 来源冲突（未裁决，仅记录）：{conflicts}")
 

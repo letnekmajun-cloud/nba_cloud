@@ -140,8 +140,6 @@ class StoreProvider:
 
         # 推断首发（代码判断版；官方 lineups 要到临场才公布）→ 进 B 的输入
         try:
-            from datetime import timedelta as _td
-
             from .lineup import projected_starters
             from .util import season_start_iso
             et_date = in_et(game.tipoff).date().isoformat()
@@ -153,6 +151,12 @@ class StoreProvider:
                     cutoff_iso, season_start)
                 for side in ("home", "away")
             }
+            # 伤停产出缺口（正 = 主队缺得更多）→ 供 B 判断是否已被盘口定价
+            from .injury_value import value_diff
+            ctx["injury_value_diff"] = value_diff(
+                self.store.con, game.home, game.away,
+                TEAMS[game.home]["full"], TEAMS[game.away]["full"],
+                et_date, cutoff_iso, season_start)
         except Exception:
             pass
         return ctx
