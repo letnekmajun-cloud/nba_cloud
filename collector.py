@@ -175,8 +175,12 @@ def cmd_injuries(store: Store) -> None:
             _fail("injuries", f"  {day} {stamp}: parse fail {type(e).__name__} {e}")
             continue
         if not rows:
-            # PDF 下载成功却解析不出一行：多半是版式改版（COL_EDGES 失效），计入告警；
-            # 不写 ok 缓存，下一轮会重试（修好解析器后能自动补回）
+            # 解析 0 行有两种情况：① 官方尚未提交名单（合法空报告，直接记为已处理）
+            # ② 版式改版（COL_EDGES 失效，需告警且不缓存以便重试）
+            if injpdf.is_pending_report(data):
+                store.set_meta(ok_key, now_iso)
+                print(f"  report {day} {stamp}: 尚无球队提交（占位报告，跳过）")
+                continue
             _fail("injuries", f"  {day} {stamp}: parsed 0 rows (PDF layout changed?)")
             continue
         n = store.add_injury_rows(report_ts, rows, now_iso)

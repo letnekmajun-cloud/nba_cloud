@@ -332,6 +332,23 @@ class TestLineupProjection(unittest.TestCase):
         self.assertAlmostEqual(sc["rate"], 0.5)
 
 
+class TestPendingReport(unittest.TestCase):
+    def test_pending_report_detection(self):
+        """占位判定：只含 NOT YET SUBMITTED、无任何具体状态 → 合法占位。"""
+        from nba_data import injpdf
+
+        self.assertTrue(injpdf._is_pending_text(
+            "INJURY REPORT 11/26/26 01:00 AM GAME DATE MATCHUP TEAM "
+            "11/27/2026 MIA@NYK MIAMI HEAT NOT YET SUBMITTED "
+            "11/27/2026 MIA@NYK NEW YORK KNICKS NOT YET SUBMITTED"))
+        # 出现具体状态 → 不是占位（即使还有个别 NOT YET SUBMITTED）
+        self.assertFalse(injpdf._is_pending_text(
+            "11/27/2026 MIA@NYK MIAMI HEAT MITCHELL - OUT (KNEE) "
+            "NEW YORK KNICKS NOT YET SUBMITTED"))
+        # 完全没有占位字样 → 不是占位
+        self.assertFalse(injpdf._is_pending_text("INJURY REPORT 11/26/26"))
+
+
 class TestInjuryReportText(unittest.TestCase):
     def test_injury_report_includes_edition_header(self):
         from nba_llm_pipeline import Game

@@ -152,6 +152,35 @@ def parse_pdf(data: bytes) -> list[dict]:
     return out
 
 
+def _is_pending_text(text: str) -> bool:
+    """文本层判定：全部球队占位（NOT YET SUBMITTED）且无任何具体状态。
+
+    注意 pdfplumber 的 extract_text 可能把单词间空格吞掉
+    （实测出现 "NOTYETSUBMITTED"），故先去掉所有空白再匹配。
+    """
+    t = "".join((text or "").upper().split())
+    if "NOTYETSUBMITTED" not in t:
+        return False
+    return not any(s in t for s in ("OUT", "QUESTIONABLE", "DOUBTFUL",
+                                    "PROBABLE", "AVAILABLE"))
+
+
+def is_pending_report(data: bytes) -> bool:
+    """是否为「全部球队 NOT YET SUBMITTED」的合法空报告。
+
+    官方报告在比赛日前一天 17:00 ET 前可能只有占位行（无任何球员状态），
+    这种 PDF 解析出 0 行是正常的，不应计入版式失效告警。
+    """
+    import pdfplumber
+
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            text = " ".join((pg.extract_text() or "") for pg in pdf.pages)
+    except Exception:
+        return False
+    return _is_pending_text(text)
+
+
 def _norm_date(s: str) -> str:
     """'11/04/2026' -> '2026-11-04'。"""
     try:
