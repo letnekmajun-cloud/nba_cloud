@@ -1,4 +1,4 @@
-﻿# Analyze-then-notify (called by nba_analyze task at 06:30).
+﻿# Analyze-then-notify (called by nba_analyze task at 06:32).
 # This file MUST be saved as UTF-8 with BOM (PowerShell 5.1 requirement).
 
 $ErrorActionPreference = "Continue"
@@ -39,7 +39,7 @@ $msg = "NBA 自动分析完成（$(Get-Date -Format 'HH:mm'))`n`n$reportLine`n" 
        "报告文件：$reportPath`n`n要现在打开完整报告吗？"
 Write-Output $msg | Out-File -FilePath "logs\notify.log" -Append -Encoding utf8
 
-$ans = [System.Windows.MessageBox]::Show($msg, "NBA 预测系统 · 06:30 报告", 'YesNo', 'Information')
+$ans = [System.Windows.MessageBox]::Show($msg, "NBA 预测系统 · 06:32 报告", 'YesNo', 'Information')
 if ($ans -eq 'Yes' -and (Test-Path $reportPath)) {
     Start-Process notepad.exe $reportPath
 }

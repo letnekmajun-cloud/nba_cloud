@@ -4,7 +4,7 @@
 数据来源：player_games.starter（ESPN boxscore 的首发标记）→ 每队每球员的
 历史首发率；伤停名单（官方最新版）排除不会出场的人；再按首发率排序取前 5。
 
-诚实边界：06:30 的分析距开赛数小时，官方首发（ESPN lineups）尚未发布，
+诚实边界：06:32 的分析距开赛数小时，官方首发（ESPN lineups）尚未发布，
 本名单是**推断版**而非官方版。赛后用同场的 player_games.starter 打分。
 """
 from __future__ import annotations
