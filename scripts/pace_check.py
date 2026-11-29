@@ -29,12 +29,60 @@ def possessions(r, side: str) -> float:
     return r["afga"] + 0.44 * r["afta"] - r["aoreb"] + r["atov"]
 
 
+HISTORY = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "pace_check_history.csv")
+HIST_HEADER = ("date,n,mae_margin_raw,mae_margin_eff,mae_total_raw,"
+               "mae_total_eff,t_margin\n")
+
+
+def _record(n, am, bm, at, bt, t1) -> None:
+    """追加一行历史（同日重复运行时覆盖当天那行，保持每周一条趋势）。"""
+    from datetime import datetime
+    day = datetime.now().strftime("%Y-%m-%d")
+    rows = []
+    if os.path.exists(HISTORY):
+        with open(HISTORY, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        rows = [x for x in lines[1:] if x.strip() and not x.startswith(day + ",")]
+    else:
+        lines = [HIST_HEADER.rstrip()]
+    rows.append(f"{day},{n},{am:.3f},{bm:.3f},{at:.3f},{bt:.3f},{t1:+.3f}")
+    with open(HISTORY, "w", encoding="utf-8", newline="\n") as f:
+        f.write(HIST_HEADER + "\n".join(rows) + "\n")
+
+
+def _markdown(n, k, am, bm, at, bt, t1, t2, verdict) -> str:
+    out = ["", "## 回合效率 vs 原始得分（每周复检）", "",
+           f"样本 {n} 场（walk-forward，收缩 k={k}）", "",
+           "| 方法 | 让分 MAE | 总分 MAE |", "|---|---|---|",
+           f"| A 原始得分（现状） | {am:.2f} | {at:.2f} |",
+           f"| B 回合效率 | {bm:.2f} | {bt:.2f} |", "",
+           f"配对检验：让分 t={t1:+.2f}，总分 t={t2:+.2f}；"
+           f"判据 t < -1.96 ⇒ **{verdict}**", ""]
+    # 趋势：最近若干次
+    if os.path.exists(HISTORY):
+        with open(HISTORY, encoding="utf-8") as f:
+            lines = [x for x in f.read().splitlines()[1:] if x.strip()]
+        if len(lines) > 1:
+            out += ["历史趋势（按时间正序，最近 8 次）：", "",
+                    "| 日期 | 样本 | 让分 A | 让分 B | t |", "|---|---|---|---|---|"]
+            for x in sorted(lines, key=lambda r: r.split(",")[0])[-8:]:
+                c = x.split(",")
+                if len(c) >= 7:
+                    out.append(f"| {c[0]} | {c[1]} | {c[2]} | {c[3]} | {c[6]} |")
+            out.append("")
+    return "\n".join(out)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="nba.sqlite")
     ap.add_argument("--since", default="2026-10-20")
     ap.add_argument("--shrink", type=float, default=6.0)
     ap.add_argument("--min-games", type=int, default=8)
+    ap.add_argument("--record", action="store_true",
+                    help="把本次结果追加到 pace_check_history.csv（周报用）")
+    ap.add_argument("--md", action="store_true", help="输出 Markdown（周报用）")
     args = ap.parse_args()
 
     con = sqlite3.connect(args.db)
@@ -113,20 +161,29 @@ def main() -> None:
         se = sd / n ** 0.5
         return m, se, (m / se if se else 0.0)
 
+    m1, se1, t1 = tstat(d_abs)
+    m2, se2, t2 = tstat(d_sq_t)
+    verdict = "显著，可考虑接入" if t1 < -1.96 else "未显著，继续观察"
+
+    if args.record:
+        _record(n, st.mean(errA), st.mean(errB), st.mean(errTA), st.mean(errTB), t1)
+
+    if args.md:
+        print(_markdown(n, k, st.mean(errA), st.mean(errB), st.mean(errTA),
+                        st.mean(errTB), t1, t2, verdict))
+        return
+
     print(f"样本 {n} 场（walk-forward，同收缩框架 k={k}）\n")
     print(f"{'方法':<24}{'让分MAE':>10}{'总分MAE':>10}")
     print(f"{'A 原始得分(现状)':<24}{st.mean(errA):>10.2f}{st.mean(errTA):>10.2f}")
     print(f"{'B 回合效率':<24}{st.mean(errB):>10.2f}{st.mean(errTB):>10.2f}")
-    m1, se1, t1 = tstat(d_abs)
-    m2, se2, t2 = tstat(d_sq_t)
     print(f"\n配对检验（正数 = 效率更差）")
     print(f"  让分 |误差| 差 {m1:+.3f}  标准误 {se1:.3f}  t={t1:+.2f}")
     print(f"  总分 MSE 差    {m2:+.3f}  标准误 {se2:.3f}  t={t2:+.2f}")
     print(f"\n判定：需让分 t < -1.96 才显著优于现状（当前 n={n}）")
-    if t1 < -1.96:
-        print("  ⇒ 达到显著，可考虑接入")
-    else:
-        print(f"  ⇒ 未显著，继续积累样本（目标 n≈600）")
+    print(f"  ⇒ {verdict}")
+    if args.record:
+        print(f"  （已记录到 {HISTORY}）")
 
 
 if __name__ == "__main__":
