@@ -519,6 +519,51 @@ class TestPlayerBaseline(unittest.TestCase):
         self.assertEqual(loss, 0.0)
 
 
+class TestTeamStats(unittest.TestCase):
+    def test_parse_team_stats_reads_display_values(self):
+        summary = {"boxscore": {"teams": [{
+            "team": {"abbreviation": "PHI"}, "homeAway": "away",
+            "statistics": [
+                {"name": "fieldGoalsMade-fieldGoalsAttempted", "displayValue": "38-88"},
+                {"name": "threePointFieldGoalsMade-threePointFieldGoalsAttempted",
+                 "displayValue": "9-34"},
+                {"name": "freeThrowsMade-freeThrowsAttempted", "displayValue": "8-11"},
+                {"name": "offensiveRebounds", "displayValue": "8"},
+                {"name": "defensiveRebounds", "displayValue": "27"},
+                {"name": "totalRebounds", "displayValue": "35"},
+                {"name": "turnovers", "displayValue": "11"},
+                {"name": "blocks", "displayValue": "1"},
+            ]}]}}
+        rows = espn.parse_team_stats(summary)
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["team"], "PHI")
+        self.assertEqual((r["fgm"], r["fga"]), (38, 88))
+        self.assertEqual((r["tpm"], r["tpa"]), (9, 34))
+        self.assertEqual((r["ftm"], r["fta"]), (8, 11))
+        self.assertEqual((r["off_reb"], r["def_reb"], r["tot_reb"]), (8, 27, 35))
+        self.assertEqual((r["turnovers"], r["blocks"]), (11, 1))
+
+    def test_team_stats_upsert_is_idempotent(self):
+        store = Store(tmpdb("ts.sqlite"))
+        row = {"team": "PHI", "fgm": 38, "fga": 88, "off_reb": 8, "turnovers": 11}
+        store.add_team_stats("g1", [row], "t1")
+        store.add_team_stats("g1", [dict(row, off_reb=9)], "t2")
+        rows = store.con.execute("SELECT COUNT(*) n FROM team_stats").fetchone()["n"]
+        got = store.con.execute(
+            "SELECT off_reb, fetched_at FROM team_stats").fetchone()
+        store.close()
+        self.assertEqual(rows, 1)
+        self.assertEqual(got["off_reb"], 9)
+        self.assertEqual(got["fetched_at"], "t2")
+
+    def test_possessions_with_oreb(self):
+        """POSS = FGA + 0.44*FTA - OREB + TOV（论文口径）。"""
+        fga, fta, oreb, tov = 88, 11, 8, 11
+        poss = fga + 0.44 * fta - oreb + tov
+        self.assertAlmostEqual(poss, 95.84, places=2)
+
+
 class TestInjuryReportText(unittest.TestCase):
     def test_injury_report_includes_edition_header(self):
         from nba_llm_pipeline import Game

@@ -99,6 +99,18 @@ CREATE TABLE IF NOT EXISTS players(
   status         TEXT,              -- Active / Injured Reserve 等
   updated_at     TEXT NOT NULL);
 
+CREATE TABLE IF NOT EXISTS team_stats(
+  game_id  TEXT NOT NULL,
+  team     TEXT NOT NULL,
+  fgm      INTEGER, fga INTEGER,
+  tpm      INTEGER, tpa INTEGER,
+  ftm      INTEGER, fta INTEGER,
+  off_reb  INTEGER, def_reb INTEGER, tot_reb INTEGER,
+  assists  INTEGER, steals INTEGER, blocks INTEGER, turnovers INTEGER,
+  fouls    INTEGER, paint_points INTEGER, fast_break_points INTEGER,
+  fetched_at TEXT,
+  PRIMARY KEY(game_id, team));
+
 CREATE TABLE IF NOT EXISTS game_lineups_raw(
   game_id     TEXT PRIMARY KEY,   -- 临场阵容原始捕获（结构待真实样本后解析）
   fetched_at  TEXT,
@@ -234,6 +246,32 @@ class Store:
             "INSERT OR REPLACE INTO game_details(game_id, fetched_at, officials, injuries_json) "
             "VALUES(?,?,?,?)", (game_id, fetched_at, officials, injuries_json))
         self.con.commit()
+
+    def add_team_stats(self, game_id: str, rows: list[dict], fetched_at: str) -> int:
+        """球队级统计（按期幂等：同场同队覆盖）。"""
+        before = self.con.total_changes
+        self.con.executemany(
+            """INSERT INTO team_stats(game_id, team, fgm, fga, tpm, tpa, ftm, fta,
+                   off_reb, def_reb, tot_reb, assists, steals, blocks, turnovers,
+                   fouls, paint_points, fast_break_points, fetched_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(game_id, team) DO UPDATE SET
+                 fgm=excluded.fgm, fga=excluded.fga, tpm=excluded.tpm,
+                 tpa=excluded.tpa, ftm=excluded.ftm, fta=excluded.fta,
+                 off_reb=excluded.off_reb, def_reb=excluded.def_reb,
+                 tot_reb=excluded.tot_reb, assists=excluded.assists,
+                 steals=excluded.steals, blocks=excluded.blocks,
+                 turnovers=excluded.turnovers, fouls=excluded.fouls,
+                 paint_points=excluded.paint_points,
+                 fast_break_points=excluded.fast_break_points,
+                 fetched_at=excluded.fetched_at""",
+            [(game_id, r["team"], r.get("fgm"), r.get("fga"), r.get("tpm"), r.get("tpa"),
+              r.get("ftm"), r.get("fta"), r.get("off_reb"), r.get("def_reb"),
+              r.get("tot_reb"), r.get("assists"), r.get("steals"), r.get("blocks"),
+              r.get("turnovers"), r.get("fouls"), r.get("paint_points"),
+              r.get("fast_break_points"), fetched_at) for r in rows if r.get("team")])
+        self.con.commit()
+        return self.con.total_changes - before
 
     def upsert_players(self, rows: list[dict], updated_at: str) -> int:
         """球队名单静态档案（按 espn_id upsert；交易后 team 会随之更新）。"""

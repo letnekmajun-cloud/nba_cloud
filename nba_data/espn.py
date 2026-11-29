@@ -208,6 +208,49 @@ def parse_injuries_fallback(summary: dict) -> list[dict]:
     return out
 
 
+def parse_team_stats(summary: dict) -> list[dict]:
+    """完赛 summary 的球队级统计（回合数/效率模型的原料）。
+
+    统计值全部在 displayValue 字符串里（如 "38-88"、"8"），value 为 None。
+    """
+    def _num(v):
+        try:
+            return int(float(v))
+        except (TypeError, ValueError):
+            return None
+
+    def _pair(v):
+        parts = str(v or "").split("-")
+        if len(parts) != 2:
+            return None, None
+        return _num(parts[0]), _num(parts[1])
+
+    out = []
+    for t in (summary.get("boxscore") or {}).get("teams") or []:
+        tri = (t.get("team") or {}).get("abbreviation")
+        if not tri:
+            continue
+        d = {s.get("name"): s.get("displayValue") for s in t.get("statistics") or []}
+        fgm, fga = _pair(d.get("fieldGoalsMade-fieldGoalsAttempted"))
+        tpm, tpa = _pair(d.get("threePointFieldGoalsMade-threePointFieldGoalsAttempted"))
+        ftm, fta = _pair(d.get("freeThrowsMade-freeThrowsAttempted"))
+        out.append({
+            "team": tri, "fgm": fgm, "fga": fga, "tpm": tpm, "tpa": tpa,
+            "ftm": ftm, "fta": fta,
+            "off_reb": _num(d.get("offensiveRebounds")),
+            "def_reb": _num(d.get("defensiveRebounds")),
+            "tot_reb": _num(d.get("totalRebounds")),
+            "assists": _num(d.get("assists")),
+            "steals": _num(d.get("steals")),
+            "blocks": _num(d.get("blocks")),
+            "turnovers": _num(d.get("turnovers")),
+            "fouls": _num(d.get("fouls")),
+            "paint_points": _num(d.get("pointsInPaint")),
+            "fast_break_points": _num(d.get("fastBreakPoints")),
+        })
+    return out
+
+
 def parse_boxscore(summary: dict) -> list[dict]:
     """完赛 summary 的球员单场数据 -> [{team, player, minutes, points,
     fgm, fga, ftm, fta, tov}]（使用率因子原料）。DNP 行 minutes/points 记 None。"""

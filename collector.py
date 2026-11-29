@@ -33,7 +33,7 @@ from nba_data.util import et_now, parse_iso, utc_iso
 
 # 本轮各源真实失败计数（网络错误/解析异常才算；"未发布/无数据"不算）
 STATS: dict[str, int] = {"games": 0, "results": 0, "summaries": 0, "injuries": 0,
-                         "news": 0, "boxscores": 0, "players": 0}
+                         "news": 0, "boxscores": 0, "teamstats": 0, "players": 0}
 LAST_ERR: dict[str, str] = {}
 BDL_RECENT_DAYS = 3          # BDL 只对最近几天兜底/校验（免费档限速，旧日期没必要）
 
@@ -218,6 +218,31 @@ def cmd_boxscores(store: Store, days: int = 6) -> None:
     print(f"boxscores: {n_rows} player line(s) added")
 
 
+def cmd_teamstats(store: Store, days: int = 6) -> None:
+    """完赛比赛的球队级统计（回合数/攻防效率原料）。
+    幂等：只抓 team_stats 里还没有的比赛；--teamstats-days 控制回溯窗口。"""
+    et = et_now()
+    since = (et - timedelta(days=days)).strftime("%Y-%m-%d")
+    rows = store.con.execute(
+        """SELECT g.game_id FROM games g JOIN results r ON r.game_id = g.game_id
+           WHERE g.espn_date >= ? AND g.game_id NOT IN
+                 (SELECT DISTINCT game_id FROM team_stats)""", (since,)).fetchall()
+    print(f"teamstats: {len(rows)} game(s) to fetch")
+    n = 0
+    for r in rows:
+        try:
+            s = espn.fetch_summary(r["game_id"])
+            parsed = espn.parse_team_stats(s)
+        except Exception as e:
+            _fail("teamstats", f"teamstats: {r['game_id']} fail: {type(e).__name__} {e}")
+            continue
+        if parsed:
+            n += store.add_team_stats(r["game_id"], parsed, utc_iso(datetime.now(timezone.utc)))
+        time.sleep(0.4)
+    total = store.con.execute("SELECT COUNT(*) FROM team_stats").fetchone()[0]
+    print(f"teamstats: {n} row(s) written; team_stats now has {total}")
+
+
 def cmd_lineups(store: Store, hours: int = 4) -> None:
     """临场先发阵容捕获：开赛 N 小时内的 pre 比赛，summary 一旦出现 lineups
     就存原始 JSON（结构待真实样本后解析）。每比赛只抓一次。"""
@@ -328,7 +353,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["games", "results", "summaries", "injuries", "news",
-                                    "boxscores", "lineups", "players", "all", "status"])
+                                    "boxscores", "teamstats", "lineups", "players",
+                                    "all", "status"])
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
     ap.add_argument("--results-days", type=int, default=3,
                     help="results 命令回填的天数（首次建仓用 --results-days 45）")
@@ -345,6 +371,7 @@ def main() -> None:
             ("players", lambda: cmd_players(store)),
             ("results", lambda: cmd_results(store, days=args.results_days)),
             ("boxscores", lambda: cmd_boxscores(store, days=max(args.results_days, 6))),
+            ("teamstats", lambda: cmd_teamstats(store, days=max(args.results_days, 6))),
             ("summaries", lambda: cmd_summaries(store)),
             ("lineups", lambda: cmd_lineups(store)),
             ("injuries", lambda: cmd_injuries(store)),
