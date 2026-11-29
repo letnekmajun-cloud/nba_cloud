@@ -102,6 +102,19 @@ def _latest_news(con, per_team: int = 6) -> dict[str, list]:
     return out
 
 
+def _rosters(con) -> dict[str, list]:
+    """每队球员档案（按位置 G/F/C 排序，再按球衣号）。"""
+    out: dict[str, list] = {}
+    for r in con.execute("""
+            SELECT team, player, jersey, position, height, weight, age, college,
+                   experience_years, status
+            FROM players
+            ORDER BY CASE position WHEN 'G' THEN 0 WHEN 'F' THEN 1
+                                   WHEN 'C' THEN 2 ELSE 3 END, jersey"""):
+        out.setdefault(r["team"], []).append(r)
+    return out
+
+
 def _ratings(store):
     try:
         from nba_data.ratings import PowerRatingsBaseline
@@ -193,6 +206,11 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
     inj_by_full = _latest_injuries(con)
     full_to_tri = {r["full_name"]: t for t, r in teams.items()}
     news = _latest_news(con)
+    rosters = _rosters(con)
+    # 球员赛季场均（用于名单里标注产出）
+    ppg = {(r["team"], r["player"]): (r["ppg"], r["n"]) for r in con.execute(
+        """SELECT pg.team, pg.player, AVG(pg.points) ppg, COUNT(*) n
+           FROM player_games pg GROUP BY pg.team, pg.player""")}
     fit = _ratings(store)
 
     def meta_val(key: str):
@@ -297,6 +315,20 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
                 if n["link"] else _esc(title)
             news_rows.append(f"<tr><td class='num tag'>{_bj(n['published_at'])}</td>"
                              f"<td><span class='tag'>[{_esc(n['tier'] or 'T?')}]</span> {link}</td></tr>")
+        roster_rows = []
+        for x in rosters.get(tri, []):
+            stat = ppg.get((tri, x["player"]))
+            avg = f"{stat[0]:.1f}" if stat else "—"
+            cls = "tag" if (x["status"] or "Active") != "Active" else ""
+            roster_rows.append(
+                f"<tr><td class='num'>{x['jersey'] if x['jersey'] is not None else '—'}</td>"
+                f"<td>{_esc(x['player'])}</td>"
+                f"<td class='num'>{_esc(x['position'] or '?')}</td>"
+                f"<td class='num'>{_esc(x['height'] or '?')}</td>"
+                f"<td class='num'>{_esc(x['age'] or '—')}</td>"
+                f"<td class='num'>{avg}</td>"
+                f"<td class='tag'>{_esc((x['college'] or '')[:14])}</td>"
+                f"<td class='{cls}'>{_esc(x['status'] or '')}</td></tr>")
         sections.append(f"""
 <section id="t-{_esc(tri)}" class="team card">
 <h2>{_esc(_zh(tri))}（{_esc(tri)}）<span class="tag"> {_esc(full)} ｜ {r['w']}胜{r['l']}负 ｜ {ppm}</span></h2>
@@ -309,7 +341,12 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 <div><h2>伤停名单（最新官方报告 {_bj(inj_ts)} BJ）</h2>
 <table><tr><th>状态</th><th>球员</th><th>原因</th></tr>{inj_rows}</table></div>
 <div><h2>最新新闻</h2><table>{''.join(news_rows) or '<tr><td class=tag>暂无</td></tr>'}</table></div>
-</div></section>""")
+</div>
+<h2>球员名单（{len(roster_rows)} 人 · 按位置排序）</h2>
+<table><tr><th>#</th><th>球员</th><th>位置</th><th>身高</th><th>年龄</th>
+<th>场均分</th><th>大学</th><th>状态</th></tr>
+{''.join(roster_rows) or '<tr><td colspan=8 class=tag>暂无名单</td></tr>'}</table>
+</section>""")
 
     page = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
