@@ -17,9 +17,13 @@ _TMP = tempfile.mkdtemp(prefix="nba_test_")
 os.environ["NBA_ANALYSIS_DB"] = os.path.join(_TMP, "analysis.sqlite")
 
 import collector  # noqa: E402
+import nba_llm_pipeline as pipe  # noqa: E402
 import run_live  # noqa: E402
 from nba_data import dashboard, espn, grading, merge_db, util  # noqa: E402
+from nba_data.player_baseline import PlayerBaseline  # noqa: E402
 from nba_data.store import Store  # noqa: E402
+
+utc_iso = util.utc_iso
 
 UTC = timezone.utc
 
@@ -425,6 +429,94 @@ class TestPlayersRoster(unittest.TestCase):
         store.close()
         self.assertEqual(r["team"], "BOS")
         self.assertEqual(r["updated_at"], "t3")
+
+
+class TestPlayerBaseline(unittest.TestCase):
+    """B 轮：球员级伤停修正。只修正让分，总分保持不动。"""
+
+    def _store(self):
+        store = Store(tmpdb("pb.sqlite"))
+        # 8 场历史，两队各 5 名主力 + 2 名替补
+        base = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        for i in range(8):
+            gid = f"g{i}"
+            t = base + timedelta(days=i)
+            store.con.execute(
+                "INSERT INTO games(game_id, tipoff_utc, home, away, venue, status) "
+                "VALUES(?,?,?,?,?,?)",
+                (gid, utc_iso(t), "AAA" if i % 2 == 0 else "BBB",
+                 "BBB" if i % 2 == 0 else "AAA", "V", "final"))
+            store.con.execute("INSERT INTO results(game_id, score_home, score_away) "
+                              "VALUES(?,?,?)", (gid, 110, 105))
+            for team in ("AAA", "BBB"):
+                for k in range(5):
+                    store.con.execute(
+                        """INSERT INTO player_games(game_id, team, player, minutes,
+                               points, fgm, fga, ftm, fta, tov, starter)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        (gid, team, f"{team}P{k}", 36.0, 20.0 - k, 5, 10, 2, 2, 1, 1))
+                store.con.execute(
+                    """INSERT INTO player_games(game_id, team, player, minutes,
+                           points, fgm, fga, ftm, fta, tov, starter)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (gid, team, f"{team}Bench", 12.0, 4.0, 2, 5, 0, 0, 0, 0))
+            store.con.commit()
+        for tri, full in (("AAA", "Alpha Team"), ("BBB", "Beta Team")):
+            store.con.execute(
+                "INSERT OR REPLACE INTO teams(tricode, espn_id, full_name, city) "
+                "VALUES(?,?,?,?)", (tri, 1, full, "C"))
+        store.con.commit()
+        return store
+
+    def test_no_injury_means_no_adjustment(self):
+        store = self._store()
+        b = PlayerBaseline(store)
+        # 23:00 UTC -> 美东同日 18:00，避免跨日导致伤停日期错位
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        g = pipe.Game(game_id="g0", home="AAA", away="BBB", tipoff=tip)
+        et = "2026-11-20"
+        self.assertEqual(b.nominal_loss("AAA", et, g.tipoff), 0.0)
+        base = b._team.predict(g, None, g.tipoff)
+        out = b.predict(g, None, g.tipoff)
+        store.close()
+        self.assertAlmostEqual(out.spread_mean, base.spread_mean, places=2)
+        self.assertAlmostEqual(out.home_win_prob, base.home_win_prob, places=4)
+
+    def test_injury_raises_away_if_home_star_out(self):
+        store = self._store()
+        b = PlayerBaseline(store)
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        g = pipe.Game(game_id="g0", home="AAA", away="BBB", tipoff=tip)
+        store.con.execute(
+            """INSERT INTO injury_reports(game_date, team, player, status, reason,
+                   report_ts) VALUES(?,?,?,?,?,?)""",
+            ("2026-11-20", "Alpha Team", "AAAP0", "Out", "Ankle",
+             utc_iso(tip - timedelta(hours=3))))
+        store.con.commit()
+        loss = b.nominal_loss("AAA", "2026-11-20", tip)
+        base = b._team.predict(g, None, tip)
+        out = b.predict(g, None, tip)
+        store.close()
+        self.assertGreater(loss, 0)
+        # 主队缺人 → 主队净胜下降 → 主队胜率下降
+        self.assertLess(out.spread_mean, base.spread_mean)
+        self.assertLess(out.home_win_prob, base.home_win_prob)
+        # 总分不修正
+        self.assertAlmostEqual(out.total_mean, base.total_mean, places=4)
+
+    def test_g_league_absence_not_counted(self):
+        store = self._store()
+        b = PlayerBaseline(store)
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        store.con.execute(
+            """INSERT INTO injury_reports(game_date, team, player, status, reason,
+                   report_ts) VALUES(?,?,?,?,?,?)""",
+            ("2026-11-20", "Alpha Team", "AAAP0", "Out",
+             "G League - Two-Way", utc_iso(tip - timedelta(hours=3))))
+        store.con.commit()
+        loss = b.nominal_loss("AAA", "2026-11-20", tip)
+        store.close()
+        self.assertEqual(loss, 0.0)
 
 
 class TestInjuryReportText(unittest.TestCase):

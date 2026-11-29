@@ -17,6 +17,13 @@ results.jsonl
 analysis.sqlite
 analysis.sqlite-wal
 analysis.sqlite-shm
+# B 轮（A/B 实验）产出
+results_b.jsonl
+analysis_b.sqlite
+analysis_b.sqlite-wal
+analysis_b.sqlite-shm
+reports_b/
+run_live_b.lock
 ledger.csv
 reports/
 run_live.lock

@@ -44,6 +44,7 @@ import ctypes
 from nba_data.baseline import MarketBaseline
 from nba_data.provider import MarketDataMissing, StoreProvider
 from nba_data.ratings import NotEnoughData, PowerRatingsBaseline
+from nba_data.player_baseline import PlayerBaseline
 from nba_data.report import render_game_report
 from nba_data.store import Store
 from nba_data.teams import TEAMS
@@ -148,32 +149,46 @@ def write_empty_report(reason: str, now: datetime, out_dir: str = "reports") -> 
 
 
 def pick_baseline(store: Store, which: str, now: datetime, model_weight: float | None):
-    """ratings = 独立力量评级基线（真实观点源）；market = 去水盘口占位（永远与市场共识）。
+    """ratings = 独立力量评级基线（真实观点源）；player = 球员级伤停修正（B 轮实验）；
+    market = 去水盘口占位（永远与市场共识）。
     返回 (baseline, label)。"""
     if which == "market":
         print("baseline: MarketBaseline (market consensus -- never disagrees with the market)")
         return MarketBaseline(store), "MarketBaseline"
     try:
-        b = PowerRatingsBaseline(store)
-        # 用当前时刻试拟合一次：数据不足立即降级为 market
-        f = b._fit(now)
-        print(f"baseline: PowerRatingsBaseline (independent of market!) "
-              f"[{f['n_rows']} games, {f['n_teams']} teams, hca={f['hca']}, "
-              f"sd_m={f['sd_m']}, sd_t={f['sd_t']}]")
+        if which == "player":
+            b = PlayerBaseline(store)
+            f = b._team._fit(now)
+            print(f"baseline: PlayerBaseline (team ratings + player-level injury adj, "
+                  f"k_net={b.k_net}) [{f['n_rows']} games, hca={f['hca']}, "
+                  f"sd_m={f['sd_m']}]")
+            label = "PlayerBaseline"
+        else:
+            b = PowerRatingsBaseline(store)
+            # 用当前时刻试拟合一次：数据不足立即降级为 market
+            f = b._fit(now)
+            print(f"baseline: PowerRatingsBaseline (independent of market!) "
+                  f"[{f['n_rows']} games, {f['n_teams']} teams, hca={f['hca']}, "
+                  f"sd_m={f['sd_m']}, sd_t={f['sd_t']}]")
+            label = "PowerRatingsBaseline"
     except NotEnoughData as e:
-        print(f"baseline: PowerRatingsBaseline unavailable ({e}) -> MarketBaseline fallback")
+        print(f"baseline: {which} unavailable ({e}) -> MarketBaseline fallback")
         print("          run `python collector.py results --results-days 45` to backfill scores")
         return MarketBaseline(store), "MarketBaseline"
     if model_weight is not None:
         pipe.W.update({"p": model_weight, "spread": model_weight, "total": model_weight})
         print(f"fusion weight: model {model_weight} / market {round(1 - model_weight, 2)} "
               f"(placeholder -- fit by backtest)")
-    return b, "PowerRatingsBaseline"
+    return b, label
 
 
 def main() -> None:
     # ---- 单实例互斥：定时任务与手动实例并发会竞态写同一批报告/结果文件 ----
-    lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_live.lock")
+    # A/B 两组各用独立锁文件：A(06:32) 与 B(07:00) 允许同时跑（读同一只读库，
+    # 输出文件互不重叠），但同一组内仍严格单实例。
+    arm = getattr(args_acc(), "arm", "a")
+    lock_name = "run_live_b.lock" if arm == "b" else "run_live.lock"
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), lock_name)
     if os.path.isfile(lock_path):
         try:
             pid = int(open(lock_path).read().strip())
@@ -211,8 +226,12 @@ def args_acc():
                     help="可选：把分析窗口进一步收窄到未来 N 小时"
                          "（默认按北京时间规则自动定：13-23 点→24h，0-12 点→当天 14:00 前）")
     ap.add_argument("--game-id", help="只处理指定 ESPN event id")
-    ap.add_argument("--baseline", choices=["ratings", "market"], default="ratings",
-                    help="ratings=独立评级基线（真实观点）；market=去水盘口占位")
+    ap.add_argument("--baseline", choices=["ratings", "player", "market"],
+                    default=None,
+                    help="ratings=A 轮老办法；player=B 轮球员级伤停修正；market=盘口占位")
+    ap.add_argument("--arm", choices=["a", "b"], default="a",
+                    help="实验分组：a=主报告(06:32)；b=球员模型实验(07:00)，"
+                         "报告/结果文件与 A 完全隔离")
     ap.add_argument("--model-weight", type=float, default=0.20,
                     help="融合时模型权重（0-1；市场占 1-w。2026-11-23 观察周结论："
                          "Brier 随权重单调变差，由 0.30 再降至 0.20）")
@@ -270,6 +289,12 @@ def _run(args: argparse.Namespace) -> int:
         return 2
     store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
     provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
+    # A/B 实验分组：B 轮默认球员级基线，且报告/结果/预测库全部分文件隔离
+    arm = getattr(args, "arm", "a")
+    if args.baseline is None:
+        args.baseline = "player" if arm == "b" else "ratings"
+    if arm == "b" and args.out == "results.jsonl":
+        args.out = "results_b.jsonl"
     baseline, baseline_label = pick_baseline(store, args.baseline, now, args.model_weight)
     meta_base = {"baseline": baseline_label, "model_weight": args.model_weight,
                  "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
@@ -387,7 +412,8 @@ def _run(args: argparse.Namespace) -> int:
             print(report)
         report_path = None
         if not args.no_save:
-            report_dir = os.path.join("reports")
+            report_dir = os.path.join(
+                "reports_b" if getattr(args, "arm", "a") == "b" else "reports")
             os.makedirs(report_dir, exist_ok=True)
             report_path = os.path.join(report_dir, f"analysis_{in_et(now):%Y-%m-%d}.md")
             with open(report_path, "a", encoding="utf-8-sig") as f:

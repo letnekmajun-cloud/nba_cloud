@@ -34,6 +34,21 @@ $settings2.StopIfGoingOnBatteries = $false
 $settings2.ExecutionTimeLimit = 'PT4H'  # 分析约 1-1.5h，留足余量防误杀
 Set-ScheduledTask -TaskName nba_analyze -Settings $settings2 | Out-Null
 
+# ---- nba_analyze_b: daily 07:00 local, B 轮实验（球员级伤停修正）----
+# 与 A 轮完全隔离：独立锁、独立报告目录 reports_b\、独立预测库 analysis_b.sqlite、
+# 独立结果文件 results_b.jsonl。不弹窗（A 仍是主报告）。
+schtasks /create /tn nba_analyze_b /tr "C:\nba_forecast\run_live_b.bat" `
+    /sc daily /st 07:00 /f | Out-Null
+
+$task2b = Get-ScheduledTask -TaskName nba_analyze_b
+$settings2b = $task2b.Settings
+$settings2b.StartWhenAvailable = $false  # 与 A 一致：错过不补跑，保持同日可比
+$settings2b.WakeToRun = $false
+$settings2b.DisallowStartIfOnBatteries = $false
+$settings2b.StopIfGoingOnBatteries = $false
+$settings2b.ExecutionTimeLimit = 'PT4H'
+Set-ScheduledTask -TaskName nba_analyze_b -Settings $settings2b | Out-Null
+
 # ---- daily_kickoff: at log on, merge cloud data + self check + popup ----
 # (schtasks /sc onlogon requires elevation; Register-ScheduledTask for the
 #  current user does not)
@@ -49,6 +64,7 @@ Register-ScheduledTask -TaskName daily_kickoff `
 
 schtasks /query /tn nba_collect /fo LIST
 schtasks /query /tn nba_analyze /fo LIST
+schtasks /query /tn nba_analyze_b /fo LIST
 schtasks /query /tn daily_kickoff /fo LIST
 
 # ---- weekly_review: every Monday 17:00, slice report + popup ----
@@ -63,4 +79,4 @@ Set-ScheduledTask -TaskName weekly_review -Settings $settings4 | Out-Null
 
 schtasks /query /tn weekly_review /fo LIST
 schtasks /run /tn nba_collect
-Write-Output "Registered: nba_collect / nba_analyze / daily_kickoff / weekly_review."
+Write-Output "Registered: nba_collect / nba_analyze / nba_analyze_b / daily_kickoff / weekly_review."
