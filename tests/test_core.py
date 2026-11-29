@@ -264,6 +264,40 @@ class TestBigMoveGuard(unittest.TestCase):
 
 
 class TestInjuryValue(unittest.TestCase):
+    def test_replacement_credit_reduces_loss(self):
+        """顶替者补偿：缺阵损失应显著小于名义场均。"""
+        from nba_data.injury_value import (adjusted_value_diff, missing_points,
+                                           replacement_adjusted_loss)
+        store = Store(tmpdb("nba.sqlite"))
+        ss = "2026-10-20T00:00:00+00:00"
+        # BOS：Star A 场均 30（首发），Bench B 场均 12（替补）
+        for i, day in enumerate(("2026-11-10", "2026-11-11", "2026-11-12")):
+            gid = f"r{i}"
+            store.upsert_game(gid, f"{day}T00:30:00+00:00", "BOS", "NYK",
+                              None, None, "post", None)
+            store.add_player_games(gid, [
+                {"team": "BOS", "player": "Star A", "minutes": 34, "points": 30, "starter": 1},
+                {"team": "BOS", "player": "Star B", "minutes": 32, "points": 18, "starter": 1},
+                {"team": "BOS", "player": "Star C", "minutes": 30, "points": 15, "starter": 1},
+                {"team": "BOS", "player": "Star D", "minutes": 28, "points": 12, "starter": 1},
+                {"team": "BOS", "player": "Star E", "minutes": 26, "points": 10, "starter": 1},
+                {"team": "BOS", "player": "Bench B", "minutes": 20, "points": 12, "starter": 0},
+            ])
+        store.add_injury_rows("2026-11-13T21:00:00+00:00",
+                              [{"game_date": "2026-11-14", "matchup": "NYK@BOS",
+                                "team": "Boston Celtics", "player": "Star A",
+                                "status": "Out", "reason": "ankle"}],
+                              "2026-11-13T21:05:00+00:00")
+        nominal = missing_points(store.con, "BOS", "Boston Celtics", "2026-11-14",
+                                 "2026-11-14T00:00:00+00:00", ss)
+        net = replacement_adjusted_loss(store.con, "BOS", "Boston Celtics", "2026-11-14",
+                                        "2026-11-14T00:00:00+00:00", ss)
+        store.close()
+        self.assertAlmostEqual(nominal, 30.0, places=1)      # 名义：缺阵者场均
+        # 净：满员前五 30+18+15+12+12=87 − 缺阵后前五 18+15+12+12+10=67 → 20
+        self.assertAlmostEqual(net, 20.0, places=1)
+        self.assertLess(net, nominal)                        # 补偿生效
+
     def test_value_diff_weights_missing_scoring(self):
         import json
         store = Store(tmpdb("nba.sqlite"))

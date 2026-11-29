@@ -325,8 +325,8 @@ def _run(args: argparse.Namespace) -> int:
             result = pipe.run_snapshot(llm, provider, baseline, game, now)
             result["model_weight"] = args.model_weight   # 存档点时权重，便于分时代归因
             try:
-                from nba_data.injury_value import value_diff
-                result["injury_value_diff"] = value_diff(
+                from nba_data.injury_value import adjusted_value_diff
+                result["injury_value_diff"], _ = adjusted_value_diff(
                     store.con, game.home, game.away,
                     TEAMS[game.home]["full"], TEAMS[game.away]["full"],
                     in_et(game.tipoff).strftime("%Y-%m-%d"),

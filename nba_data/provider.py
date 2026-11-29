@@ -151,9 +151,9 @@ class StoreProvider:
                     cutoff_iso, season_start)
                 for side in ("home", "away")
             }
-            # 伤停产出缺口（正 = 主队缺得更多）→ 供 B 判断是否已被盘口定价
-            from .injury_value import value_diff
-            ctx["injury_value_diff"] = value_diff(
+            # 伤停产出缺口（含顶替者补偿的净缺口，正 = 主队损失更大）
+            from .injury_value import adjusted_value_diff
+            ctx["injury_value_diff"], _ = adjusted_value_diff(
                 self.store.con, game.home, game.away,
                 TEAMS[game.home]["full"], TEAMS[game.away]["full"],
                 et_date, cutoff_iso, season_start)
