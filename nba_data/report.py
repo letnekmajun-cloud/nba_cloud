@@ -118,7 +118,10 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
             p = (proj or {}).get(key) or {}
             if not p.get("starters"):
                 continue
-            names = "、".join(f"{x['player']}({x['rate']:.0%})" for x in p["starters"])
+            names = "、".join(
+                f"{x['player']}({x.get('position') or '?'} {x.get('height') or '?'} "
+                f"首发率{x['rate']:.0%})"
+                for x in p["starters"])
             extra = ""
             if p.get("unavailable"):
                 extra = f"；缺阵排除：{'、'.join(p['unavailable'][:6])}"

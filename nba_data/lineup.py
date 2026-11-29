@@ -63,8 +63,23 @@ def projected_starters(con: sqlite3.Connection, team_tri: str, team_full: str,
                 unavailable.add(r["player"])
 
     picks = [p for p in rates if p["player"] not in unavailable][:STARTERS]
+    # 附带静态档案（位置/身高）便于报告展示
+    for p in picks:
+        prof = player_profile(con, p["player"])
+        if prof:
+            p["position"] = prof.get("position")
+            p["height"] = prof.get("height")
     return {"team": team_tri, "starters": picks,
             "unavailable": [p["player"] for p in rates if p["player"] in unavailable]}
+
+
+def player_profile(con: sqlite3.Connection, player: str) -> dict | None:
+    """球员静态档案（位置/身高/球衣号等）；未建档返回 None。"""
+    r = con.execute(
+        """SELECT player, team, position, height, weight, age, jersey, college,
+                  experience_years, status FROM players WHERE player=?""",
+        (player,)).fetchone()
+    return dict(r) if r else None
 
 
 def format_for_prompt(proj: dict) -> str:

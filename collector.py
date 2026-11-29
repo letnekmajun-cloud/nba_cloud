@@ -33,7 +33,7 @@ from nba_data.util import et_now, parse_iso, utc_iso
 
 # 本轮各源真实失败计数（网络错误/解析异常才算；"未发布/无数据"不算）
 STATS: dict[str, int] = {"games": 0, "results": 0, "summaries": 0, "injuries": 0,
-                         "news": 0, "boxscores": 0}
+                         "news": 0, "boxscores": 0, "players": 0}
 LAST_ERR: dict[str, str] = {}
 BDL_RECENT_DAYS = 3          # BDL 只对最近几天兜底/校验（免费档限速，旧日期没必要）
 
@@ -251,6 +251,26 @@ def cmd_lineups(store: Store, hours: int = 4) -> None:
     print(f"lineups: {found} captured")
 
 
+def cmd_players(store: Store) -> None:
+    """30 队球员静态档案（位置/身高/球衣号/大学等）——按 espn_id upsert。"""
+    rows = store.con.execute(
+        "SELECT tricode, espn_id FROM teams WHERE espn_id IS NOT NULL "
+        "ORDER BY tricode").fetchall()
+    print(f"players: {len(rows)} team(s)")
+    total = 0
+    for t in rows:
+        athletes = espn.fetch_roster(int(t["espn_id"]))
+        if not athletes:
+            _fail("players", f"players: {t['tricode']} roster fetch failed")
+            continue
+        parsed = espn.parse_roster(athletes, t["tricode"])
+        n = store.upsert_players(parsed, utc_iso(datetime.now(timezone.utc)))
+        total += n
+        time.sleep(0.3)
+    n_all = store.con.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+    print(f"players: upserted {total} change(s); players table now has {n_all}")
+
+
 def cmd_news(store: Store, hours: int = 48) -> None:
     now = _now()
     teams = store.upcoming_teams(utc_iso(now), utc_iso(now + timedelta(hours=hours)))
@@ -308,7 +328,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["games", "results", "summaries", "injuries", "news",
-                                    "boxscores", "lineups", "all", "status"])
+                                    "boxscores", "lineups", "players", "all", "status"])
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
     ap.add_argument("--results-days", type=int, default=3,
                     help="results 命令回填的天数（首次建仓用 --results-days 45）")
@@ -322,6 +342,7 @@ def main() -> None:
             return
         steps = [
             ("games", lambda: cmd_games(store)),
+            ("players", lambda: cmd_players(store)),
             ("results", lambda: cmd_results(store, days=args.results_days)),
             ("boxscores", lambda: cmd_boxscores(store, days=max(args.results_days, 6))),
             ("summaries", lambda: cmd_summaries(store)),

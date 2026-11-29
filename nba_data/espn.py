@@ -258,6 +258,62 @@ def parse_boxscore(summary: dict) -> list[dict]:
     return out
 
 
+def fetch_roster(team_espn_id: int) -> list[dict]:
+    """球队名单（含静态资料）。结构变化时不致命，返回空列表。"""
+    try:
+        d = json.loads(http_get(f"{BASE}/teams/{team_espn_id}/roster"))
+    except Exception:
+        return []
+    return d.get("athletes") or []
+
+
+def parse_roster(athletes: list[dict], team_tri: str) -> list[dict]:
+    """名单 -> 球员静态档案行。缺字段记为 None，不猜测。"""
+
+    def _int(x):
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return None
+
+    out = []
+    for a in athletes:
+        name = a.get("fullName") or a.get("displayName")
+        if not name:
+            continue
+        pos = a.get("position")
+        if isinstance(pos, dict):
+            pos = pos.get("abbreviation") or pos.get("name")
+        college = a.get("college")
+        if isinstance(college, dict):
+            college = college.get("name")
+        bp = a.get("birthPlace") or {}
+        born = ", ".join(x for x in (bp.get("city"), bp.get("state"),
+                                     bp.get("country")) if x) or None
+        exp = a.get("experience")
+        if isinstance(exp, dict):
+            exp = exp.get("years")
+        status = a.get("status")
+        if isinstance(status, dict):
+            status = status.get("name")
+        out.append({
+            "espn_id": _int(a.get("id")),
+            "team": team_tri,
+            "player": name,
+            "jersey": _int(a.get("jersey")),
+            "position": pos,
+            "height": a.get("displayHeight"),
+            "weight": a.get("displayWeight"),
+            "age": _int(a.get("age")),
+            "birth_date": (a.get("dateOfBirth") or "")[:10] or None,
+            "birth_place": born,
+            "college": college,
+            "experience_years": _int(exp),
+            "status": status,
+        })
+    return out
+
+
 def parse_news(articles: list[dict], team: str) -> list[dict]:
     items = []
     for a in articles:

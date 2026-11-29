@@ -83,6 +83,22 @@ CREATE TABLE IF NOT EXISTS game_details(
   injuries_json  TEXT,            -- ESPN summary 伤病兜底（JSON 数组）
   PRIMARY KEY(game_id, fetched_at));
 
+CREATE TABLE IF NOT EXISTS players(
+  espn_id        INTEGER PRIMARY KEY,
+  team           TEXT NOT NULL,     -- ESPN tricode（随交易更新）
+  player         TEXT NOT NULL,
+  jersey         INTEGER,
+  position       TEXT,              -- G / F / C 等（ESPN abbreviation）
+  height         TEXT,              -- 如 6' 10"
+  weight         TEXT,              -- 如 240 lbs
+  age            INTEGER,
+  birth_date     TEXT,
+  birth_place    TEXT,
+  college        TEXT,
+  experience_years INTEGER,
+  status         TEXT,              -- Active / Injured Reserve 等
+  updated_at     TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS game_lineups_raw(
   game_id     TEXT PRIMARY KEY,   -- 临场阵容原始捕获（结构待真实样本后解析）
   fetched_at  TEXT,
@@ -218,6 +234,29 @@ class Store:
             "INSERT OR REPLACE INTO game_details(game_id, fetched_at, officials, injuries_json) "
             "VALUES(?,?,?,?)", (game_id, fetched_at, officials, injuries_json))
         self.con.commit()
+
+    def upsert_players(self, rows: list[dict], updated_at: str) -> int:
+        """球队名单静态档案（按 espn_id upsert；交易后 team 会随之更新）。"""
+        before = self.con.total_changes
+        self.con.executemany(
+            """INSERT INTO players(espn_id, team, player, jersey, position, height,
+                   weight, age, birth_date, birth_place, college, experience_years,
+                   status, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(espn_id) DO UPDATE SET
+                 team=excluded.team, player=excluded.player, jersey=excluded.jersey,
+                 position=excluded.position, height=excluded.height,
+                 weight=excluded.weight, age=excluded.age,
+                 birth_date=excluded.birth_date, birth_place=excluded.birth_place,
+                 college=excluded.college, experience_years=excluded.experience_years,
+                 status=excluded.status, updated_at=excluded.updated_at""",
+            [(r["espn_id"], r["team"], r["player"], r.get("jersey"), r.get("position"),
+              r.get("height"), r.get("weight"), r.get("age"), r.get("birth_date"),
+              r.get("birth_place"), r.get("college"), r.get("experience_years"),
+              r.get("status"), updated_at) for r in rows
+             if r.get("espn_id")])
+        self.con.commit()
+        return self.con.total_changes - before
 
     def add_player_games(self, game_id: str, rows: list[dict]) -> int:
         before = self.con.total_changes

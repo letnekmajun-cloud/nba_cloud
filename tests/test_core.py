@@ -383,6 +383,50 @@ class TestPendingReport(unittest.TestCase):
         self.assertFalse(injpdf._is_pending_text("INJURY REPORT 11/26/26"))
 
 
+class TestPlayersRoster(unittest.TestCase):
+    def test_parse_roster_maps_fields(self):
+        athletes = [{
+            "id": "4431680", "fullName": "Onyeka Okongwu", "jersey": "17",
+            "position": {"id": "7", "name": "Forward", "abbreviation": "F"},
+            "displayHeight": "6' 10\"", "displayWeight": "240 lbs", "age": 25,
+            "dateOfBirth": "2000-12-11T08:00Z",
+            "birthPlace": {"city": "Chino", "state": "CA", "country": "USA"},
+            "college": {"name": "USC"}, "experience": {"years": 7},
+            "status": {"name": "Active"},
+        }]
+        rows = espn.parse_roster(athletes, "ATL")
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual(r["espn_id"], 4431680)
+        self.assertEqual(r["team"], "ATL")
+        self.assertEqual(r["player"], "Onyeka Okongwu")
+        self.assertEqual((r["jersey"], r["position"]), (17, "F"))
+        self.assertEqual((r["height"], r["weight"], r["age"]),
+                         ("6' 10\"", "240 lbs", 25))
+        self.assertEqual(r["birth_date"], "2000-12-11")
+        self.assertEqual(r["birth_place"], "Chino, CA, USA")
+        self.assertEqual((r["college"], r["experience_years"], r["status"]),
+                         ("USC", 7, "Active"))
+
+    def test_players_upsert_is_idempotent_and_updates_team(self):
+        store = Store(tmpdb("nba.sqlite"))
+        row = {"espn_id": 1, "team": "ATL", "player": "Test Guy", "jersey": 9,
+               "position": "G", "height": "6' 2\"", "weight": "190 lbs", "age": 24,
+               "birth_date": "2001-01-01", "birth_place": "X, Y", "college": "Z",
+               "experience_years": 2, "status": "Active"}
+        store.upsert_players([row], "t1")
+        store.upsert_players([row], "t2")            # 重复写入不产生新行
+        n = store.con.execute("SELECT COUNT(*) FROM players").fetchone()[0]
+        self.assertEqual(n, 1)
+        moved = dict(row, team="BOS")                # 交易后 team 应更新
+        store.upsert_players([moved], "t3")
+        r = store.con.execute(
+            "SELECT team, updated_at FROM players WHERE espn_id=1").fetchone()
+        store.close()
+        self.assertEqual(r["team"], "BOS")
+        self.assertEqual(r["updated_at"], "t3")
+
+
 class TestInjuryReportText(unittest.TestCase):
     def test_injury_report_includes_edition_header(self):
         from nba_llm_pipeline import Game
