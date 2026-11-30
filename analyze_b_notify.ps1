@@ -9,14 +9,10 @@ $statusPath = "logs\analyze_b_status.txt"
 $logPath    = "logs\analyze_b.log"
 $start      = Get-Date
 
-# B 轮专用模型（留空 = 沿用 .env 里的 MODEL_A / MODEL_B，与 A 轮一致）
-# 注意：改这里会让 A/B 同时差两个变量（参数 + 模型），解读结果时要知道。
-# 选型记录（2026-11-30 实测，真实 build_user_b prompt）：
-#   zai-org/glm-5.3       每次 >90s 超时，重试 5 次全失败 —— 不可用
-#   z-ai/glm-5.3-flashx   41~54s，合规但偶发 450s 卡顿，单场约 13 分钟
-#   gpt-6.1-terra         约 9s，5/5 一次通过 schema，推理遵守"不重复计价" —— 采用
+# B 轮模型：留空 = 沿用 .env（现在 .env 里 MODEL_B 已是 gpt-6.1-terra，两轮一致）。
+# 限速兜底由 nba_llm_pipeline 的 FALLBACK_MODEL 处理（.env: OPENCODE_FALLBACK_MODEL）。
 $ModelA = ""
-$ModelB = "gpt-6.1-terra"
+$ModelB = ""
 $modelArgs = @()
 if ($ModelA) { $modelArgs += @("--model-a", $ModelA) }
 if ($ModelB) { $modelArgs += @("--model-b", $ModelB) }

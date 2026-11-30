@@ -520,6 +520,57 @@ class TestPlayerBaseline(unittest.TestCase):
         self.assertEqual(loss, 0.0)
 
 
+class TestRateLimitFallback(unittest.TestCase):
+    """429 限速 -> 本次运行余下调用粘滞改用兜底模型。"""
+
+    def _client(self):
+        c = pipe.LLMClient(base_url="http://127.0.0.1:9/v1", api_key="dummy",
+                           retries=3)
+        c.fallback_model = "deepseek/deepseek-v4-pro"
+        return c
+
+    def test_429_switches_to_fallback_stickily(self):
+        c = self._client()
+        seen = []
+
+        def fake_call(model, messages, temperature):
+            seen.append(model)
+            if model == "gpt-6.1-terra":
+                raise pipe.LLMHTTPError(429, "rate limited")
+            return '{"ok":1}'
+
+        c._call = fake_call
+        self.assertEqual(c.chat("gpt-6.1-terra", [], 0.0), '{"ok":1}')
+        self.assertEqual(c.last_model_used, "deepseek/deepseek-v4-pro")
+        self.assertEqual(c._switched["gpt-6.1-terra"], "deepseek/deepseek-v4-pro")
+        # 第二次调用同一个原模型：直接走兜底，不再请求原模型
+        self.assertEqual(c.chat("gpt-6.1-terra", [], 0.0), '{"ok":1}')
+        self.assertEqual(seen.count("gpt-6.1-terra"), 1)
+        self.assertEqual(seen.count("deepseek/deepseek-v4-pro"), 2)
+
+    def test_non_429_error_does_not_switch(self):
+        c = self._client()
+
+        def fake_call(model, messages, temperature):
+            raise pipe.LLMHTTPError(500, "boom")
+
+        c._call = fake_call
+        with self.assertRaises(pipe.LLMHTTPError):
+            c.chat("gpt-6.1-terra", [], 0.0)
+        self.assertEqual(c._switched, {})
+
+    def test_no_switch_when_already_fallback(self):
+        c = self._client()
+
+        def fake_call(model, messages, temperature):
+            raise pipe.LLMHTTPError(429, "rate limited")
+
+        c._call = fake_call
+        with self.assertRaises(pipe.LLMHTTPError):
+            c.chat("deepseek/deepseek-v4-pro", [], 0.0)
+        self.assertEqual(c._switched, {})
+
+
 class TestProbTemp(unittest.TestCase):
     """离散度校准：默认 1.0 必须与旧行为完全一致。"""
 

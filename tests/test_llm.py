@@ -188,7 +188,9 @@ class TestMessagesPath(unittest.TestCase):
             self.assertEqual(len(self.srv.requests), 1, code)
 
     def test_transient_statuses_are_retried(self):
-        self.srv.script = [(429, {"error": {}}), (502, {"error": {}}), (200, OK_MSG)]
+        # 注意：429 已改为「切兜底模型」（见 test_core.TestRateLimitFallback），
+        # 这里用其它瞬时错误验证同模型重试 + 指数退避。
+        self.srv.script = [(502, {"error": {}}), (503, {"error": {}}), (200, OK_MSG)]
         with mock.patch("time.sleep") as sl:
             out = self._client().chat("claude-sonnet-5-5", [{"role": "user", "content": "x"}], 0)
         self.assertEqual(json.loads(out), {"hello": "world"})

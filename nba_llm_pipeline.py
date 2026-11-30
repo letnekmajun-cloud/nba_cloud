@@ -104,6 +104,8 @@ API_KEY = _cfg("API_KEY")
 # 两种都已支持（见 LLMClient）。用 --list-models 查可用模型与各自支持的端点。
 MODEL_A = _cfg("MODEL_A")      # 抽取任务，可用较便宜的模型
 MODEL_B = _cfg("MODEL_B")      # 判断任务，建议用更强的模型
+# 限速兜底：某个模型触发 429 后，本次运行余下调用全部改用这个模型
+FALLBACK_MODEL = _cfg("FALLBACK_MODEL", "deepseek/deepseek-v4-pro")
 DB_PATH = os.getenv("NBA_DB", "llm_calls.sqlite")
 
 PROMPT_VERSION = {"A": "a_v1", "B": "b_v1"}
@@ -312,6 +314,9 @@ class LLMClient:
         self.timeout = float(os.getenv("LLM_TIMEOUT", "90") or 90)
         self.retries = retries
         self.max_tokens = int(os.getenv("LLM_MAX_TOKENS", "8192"))   # 仅 /messages 必填
+        self.fallback_model = FALLBACK_MODEL
+        self._switched: dict[str, str] = {}   # 原模型 -> 兜底模型（限速后粘滞生效）
+        self.last_model_used: str | None = None
         self.headers = {"User-Agent": os.getenv("LLM_USER_AGENT", "nba-llm-pipeline/1.0")}
         if "opencode.ai" in self.base_url:
             self.headers["x-opencode-session"] = (
@@ -354,6 +359,8 @@ class LLMClient:
         if not model:
             raise RuntimeError(
                 f"未设置模型 ID（{PROVIDER_PREFIX}_MODEL_A / {PROVIDER_PREFIX}_MODEL_B）")
+        # 限速后粘滞切换：同一原模型之后一律走兜底模型
+        model = self._switched.get(model, model)
         for i in range(self.retries):
             try:
                 if i == 0:
@@ -361,12 +368,21 @@ class LLMClient:
                 else:
                     print(f"[llm] {model} 重试 {i}/{self.retries - 1}…", flush=True)
                 t0 = time.perf_counter()
+                self.last_model_used = model
                 out = self._call(model, messages, temperature)
                 print(f"[llm] 完成，耗时 {time.perf_counter() - t0:.0f}s，"
                       f"{len(out)} 字符", flush=True)
                 return out
             except Exception as e:
                 status = getattr(e, "status_code", None)
+                # 限速兜底：换到 FALLBACK_MODEL 后立即重试，且后续调用都沿用它
+                if (status == 429 and self.fallback_model
+                        and model != self.fallback_model):
+                    print(f"[llm] {model} 触发限速(429)，本次运行余下调用改用兜底模型 "
+                          f"{self.fallback_model}", flush=True)
+                    self._switched[model] = self.fallback_model
+                    model = self.fallback_model
+                    continue
                 if (status == 400 and model not in self.no_temperature
                         and "temperature" in str(e).lower()):
                     self.no_temperature.add(model)      # 该模型不接受自定义 temperature
@@ -441,12 +457,13 @@ def call_json(llm: LLM, model: str, system: str, user: str, schema: type[BaseMod
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     for _ in range(max_fix + 1):
         raw = llm.chat(model, msgs, temperature)
+        used = getattr(llm, "last_model_used", None) or model   # 限速兜底后为实际模型
         try:
             obj = schema.model_validate(extract_json(raw))
-            log_call(stage, game_id, as_of, model, user, raw, True)
+            log_call(stage, game_id, as_of, used, user, raw, True)
             return obj
         except ValueError as e:         # JSONDecodeError 与 pydantic.ValidationError 均为其子类
-            log_call(stage, game_id, as_of, model, user, raw, False)
+            log_call(stage, game_id, as_of, used, user, raw, False)
             msgs += [{"role": "assistant", "content": raw},
                      {"role": "user", "content": f"输出不符合 schema：{str(e)[:500]}\n请只输出修正后的 JSON。"}]
     raise SchemaError(f"阶段 {stage} 多次输出不合规")
