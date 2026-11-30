@@ -21,6 +21,7 @@ import nba_llm_pipeline as pipe  # noqa: E402
 import run_live  # noqa: E402
 from nba_data import dashboard, espn, grading, merge_db, util  # noqa: E402
 from nba_data.player_baseline import PlayerBaseline  # noqa: E402
+from nba_data.ratings import PowerRatingsBaseline  # noqa: E402
 from nba_data.store import Store  # noqa: E402
 
 utc_iso = util.utc_iso
@@ -517,6 +518,59 @@ class TestPlayerBaseline(unittest.TestCase):
         loss = b.nominal_loss("AAA", "2026-11-20", tip)
         store.close()
         self.assertEqual(loss, 0.0)
+
+
+class TestProbTemp(unittest.TestCase):
+    """离散度校准：默认 1.0 必须与旧行为完全一致。"""
+
+    def _store(self):
+        store = Store(tmpdb("pt.sqlite"))
+        base = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        for i in range(10):
+            gid = f"t{i}"
+            t = base + timedelta(days=i)
+            home, away = ("AAA", "BBB") if i % 2 == 0 else ("BBB", "AAA")
+            store.con.execute(
+                "INSERT INTO games(game_id, tipoff_utc, home, away, venue, status) "
+                "VALUES(?,?,?,?,?,?)", (gid, utc_iso(t), home, away, "V", "final"))
+            store.con.execute("INSERT INTO results(game_id, score_home, score_away) "
+                              "VALUES(?,?,?)", (gid, 118, 104))
+            store.con.commit()
+        return store
+
+    def test_default_temp_is_identity(self):
+        store = self._store()
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        g = pipe.Game(game_id="t0", home="AAA", away="BBB", tipoff=tip)
+        b1 = PowerRatingsBaseline(store)
+        b2 = PowerRatingsBaseline(store, prob_temp=1.0)
+        r1, r2 = b1.predict(g, None, tip), b2.predict(g, None, tip)
+        store.close()
+        self.assertEqual(r1.home_win_prob, r2.home_win_prob)
+        self.assertAlmostEqual(r1.spread_mean, r2.spread_mean, places=4)
+
+    def test_higher_temp_pushes_away_from_half(self):
+        store = self._store()
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        g = pipe.Game(game_id="t0", home="AAA", away="BBB", tipoff=tip)
+        lo = PowerRatingsBaseline(store, prob_temp=1.0).predict(g, None, tip)
+        hi = PowerRatingsBaseline(store, prob_temp=1.8).predict(g, None, tip)
+        store.close()
+        self.assertGreater(lo.home_win_prob, 0.5)      # 主队更强
+        self.assertGreater(hi.home_win_prob, lo.home_win_prob)
+        # 让分预测本身不受温度影响
+        self.assertAlmostEqual(lo.spread_mean, hi.spread_mean, places=4)
+
+    def test_player_baseline_forwards_temp(self):
+        store = self._store()
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        g = pipe.Game(game_id="t0", home="AAA", away="BBB", tipoff=tip)
+        b = PlayerBaseline(store, prob_temp=1.7)
+        out = b.predict(g, None, tip)
+        store.close()
+        self.assertEqual(b.prob_temp, 1.7)
+        self.assertEqual(b._team.prob_temp, 1.7)
+        self.assertLessEqual(out.home_win_prob, 0.95)
 
 
 class TestTeamStats(unittest.TestCase):

@@ -41,10 +41,13 @@ class PlayerBaseline:
     """球队级基线 + 球员级伤停让分修正。"""
 
     def __init__(self, store: Store, lookback_days: int = 75, shrink: float = 6.0,
-                 min_games: int = 6, k_net: float = K_NET):
+                 min_games: int = 6, k_net: float = K_NET,
+                 prob_temp: float = 1.0):
         self.store = store
         self.k_net = k_net
-        self._team = PowerRatingsBaseline(store, lookback_days, shrink, min_games)
+        self.prob_temp = prob_temp
+        self._team = PowerRatingsBaseline(store, lookback_days, shrink, min_games,
+                                          prob_temp=prob_temp)
         self._cache: dict = {}
         self._full = None
 
@@ -149,7 +152,7 @@ class PlayerBaseline:
             return base
 
         margin = base.spread_mean + adj
-        p_home = norm_cdf(margin / base.spread_sd)
+        p_home = norm_cdf(self.prob_temp * margin / base.spread_sd)
         p_home = min(max(p_home, 0.05), 0.95)
 
         drivers = list(base.top_drivers) + [

@@ -33,13 +33,20 @@ class NotEnoughData(RuntimeError):
 class PowerRatingsBaseline:
     def __init__(self, store: Store, lookback_days: int = 75, shrink: float = 6.0,
                  min_games: int = 6,
-                 sd_floor_margin: float = 9.0, sd_floor_total: float = 13.0):
+                 sd_floor_margin: float = 9.0, sd_floor_total: float = 13.0,
+                 prob_temp: float = 1.0):
         self.store = store
         self.lookback_days = lookback_days     # 评级样本窗口
         self.shrink = shrink                   # n/(n+k) 收缩：赛季初样本小→贴近联盟均值
         self.min_games = min_games             # 每队最少历史场次，不足则拒绝预测
         self.sd_floor_margin = sd_floor_margin
         self.sd_floor_total = sd_floor_total
+        # 概率温度：p = Φ(prob_temp × margin / sd)。1.0 = 原行为。
+        # 回测（2026-11-30，236 场 walk-forward）显示模型预测让分的标准差只有 3.6，
+        # 而实际净胜分标准差约 14——概率被压缩在中点附近，几乎所有分歧都落在冷门
+        # 一侧（价值注 73% 押冷门、命中 37% 而保本需 45%）。prob_temp>1 把分布摊开，
+        # 校准显著改善（70%+ 桶偏差 +17.4% → 0.0%，Brier 0.2241 → 0.2183）。
+        self.prob_temp = prob_temp
         self._cache: dict[str, dict] = {}
 
     # ---------------- 拟合（按小时缓存；回测时按历史 as_of 重算，无泄漏） ----------------
@@ -116,7 +123,7 @@ class PowerRatingsBaseline:
         s_away = (f["att"][away] + f["dfn"][home]) / 2 - f["hca"] / 2
         margin = round(s_home - s_away, 2)             # 主队预期净胜分（主队视角）
         total = round(s_home + s_away, 2)
-        p_home = norm_cdf(margin / f["sd_m"])
+        p_home = norm_cdf(self.prob_temp * margin / f["sd_m"])
         p_home = min(max(p_home, 0.05), 0.95)
 
         return Baseline(

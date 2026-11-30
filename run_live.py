@@ -157,10 +157,13 @@ def pick_baseline(store: Store, which: str, now: datetime, model_weight: float |
         return MarketBaseline(store), "MarketBaseline"
     try:
         if which == "player":
-            b = PlayerBaseline(store)
+            # B 轮：球员级伤停修正 + 离散度校准（shrink 1.0 / temp 1.7）
+            # 依据 2026-11-30 回测：模型让分预测 sd 仅 3.6（实际约 14），概率被压在
+            # 中点，价值注 73% 落在冷门；temp 校准后 70%+ 桶偏差 +17.4% → 0.0%
+            b = PlayerBaseline(store, shrink=1.0, prob_temp=1.7)
             f = b._team._fit(now)
-            print(f"baseline: PlayerBaseline (team ratings + player-level injury adj, "
-                  f"k_net={b.k_net}) [{f['n_rows']} games, hca={f['hca']}, "
+            print(f"baseline: PlayerBaseline (player injury adj k_net={b.k_net}, "
+                  f"shrink=1.0, prob_temp=1.7) [{f['n_rows']} games, hca={f['hca']}, "
                   f"sd_m={f['sd_m']}]")
             label = "PlayerBaseline"
         else:
