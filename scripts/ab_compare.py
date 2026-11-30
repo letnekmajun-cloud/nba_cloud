@@ -93,7 +93,7 @@ def main() -> None:
     common = sorted(set(A) & set(B))
     if not common:
         print(f"无共同样本：A {len(A)} 条，B {len(B)} 条。"
-              f"（B 轮首跑于 07:00，需两轮都覆盖同一场比赛）")
+              f"（A/B 两轮同时点运行，需两轮都覆盖同一场比赛）")
         return
 
     a = arm_metrics({g: A[g] for g in common}, res)

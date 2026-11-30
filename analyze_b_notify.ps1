@@ -1,4 +1,4 @@
-﻿# B 轮（07:00 球员模型实验）运行器：静默执行 + 状态记录 + 完成气泡提醒。
+﻿# B 轮（06:32 球员模型实验，与 A 轮同时点）运行器：静默执行 + 状态记录 + 完成气泡提醒。
 # 本文件必须存为 UTF-8 with BOM（PowerShell 5.1 要求）。
 
 $ErrorActionPreference = "Continue"

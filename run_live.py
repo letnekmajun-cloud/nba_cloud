@@ -187,8 +187,8 @@ def pick_baseline(store: Store, which: str, now: datetime, model_weight: float |
 
 def main() -> None:
     # ---- 单实例互斥：定时任务与手动实例并发会竞态写同一批报告/结果文件 ----
-    # A/B 两组各用独立锁文件：A(06:32) 与 B(07:00) 允许同时跑（读同一只读库，
-    # 输出文件互不重叠），但同一组内仍严格单实例。
+    # A/B 两组各用独立锁文件：A 与 B 同一时点(06:32)同时跑（读同一只读库，
+    # 看到完全相同的快照），输出文件互不重叠，但同一组内仍严格单实例。
     arm = getattr(args_acc(), "arm", "a")
     lock_name = "run_live_b.lock" if arm == "b" else "run_live.lock"
     lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), lock_name)
@@ -233,7 +233,8 @@ def args_acc():
                     default=None,
                     help="ratings=A 轮老办法；player=B 轮球员级伤停修正；market=盘口占位")
     ap.add_argument("--arm", choices=["a", "b"], default="a",
-                    help="实验分组：a=主报告(06:32)；b=球员模型实验(07:00)，"
+                    help="实验分组：a=主报告（06:32，老参数）；"
+                         "b=实验组（同时点，离散度校准+球员修正），"
                          "报告/结果文件与 A 完全隔离")
     ap.add_argument("--model-weight", type=float, default=0.20,
                     help="融合时模型权重（0-1；市场占 1-w。2026-11-23 观察周结论："

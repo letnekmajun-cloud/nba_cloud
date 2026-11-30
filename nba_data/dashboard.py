@@ -271,7 +271,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 <h2>分析任务状态</h2>
 <table><tr><th>任务</th><th>最近一次运行</th></tr>
 <tr><td><b>A 轮 06:32</b>（主报告）</td><td>{a_status}</td></tr>
-<tr><td>B 轮 07:00（实验）</td><td>{b_status}</td></tr>
+<tr><td>B 轮 06:32（实验）</td><td>{b_status}</td></tr>
 </table>
 <h2>数据新鲜度</h2><div>{chips}</div>
 <div class="grid">

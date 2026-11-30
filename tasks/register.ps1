@@ -34,11 +34,12 @@ $settings2.StopIfGoingOnBatteries = $false
 $settings2.ExecutionTimeLimit = 'PT4H'  # 分析约 1-1.5h，留足余量防误杀
 Set-ScheduledTask -TaskName nba_analyze -Settings $settings2 | Out-Null
 
-# ---- nba_analyze_b: daily 07:00 local, B 轮实验（球员级伤停修正）----
-# 与 A 轮完全隔离：独立锁、独立报告目录 reports_b\、独立预测库 analysis_b.sqlite、
-# 独立结果文件 results_b.jsonl。不弹窗（A 仍是主报告）。
+# ---- nba_analyze_b: daily 06:32 local, B 轮实验（与 A 轮同一时点，数据完全一致）----
+# 与 A 轮同时触发：独立锁、独立报告目录 reports_b\、独立预测库 analysis_b.sqlite、
+# 独立结果文件 results_b.jsonl，两者互不阻塞。不弹窗（A 仍是主报告）。
+# 同一时点是为了 A/B 对照干净——两轮看到的是完全相同的库快照。
 schtasks /create /tn nba_analyze_b /tr "C:\nba_forecast\run_live_b.bat" `
-    /sc daily /st 07:00 /f | Out-Null
+    /sc daily /st 06:32 /f | Out-Null
 
 $task2b = Get-ScheduledTask -TaskName nba_analyze_b
 $settings2b = $task2b.Settings
