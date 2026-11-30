@@ -11,13 +11,19 @@ $start      = Get-Date
 
 # B 轮专用模型（留空 = 沿用 .env 里的 MODEL_A / MODEL_B，与 A 轮一致）
 # 注意：改这里会让 A/B 同时差两个变量（参数 + 模型），解读结果时要知道。
+# 选型记录（2026-11-30 实测）：
+#   zai-org/glm-5.3       真实 prompt 下每次 >90s 超时，重试 5 次全失败 —— 不可用
+#   z-ai/glm-5.3-flashx   41~54s，3/3 首次通过 schema —— 采用
 $ModelA = ""
-$ModelB = ""
+$ModelB = "z-ai/glm-5.3-flashx"
 $modelArgs = @()
 if ($ModelA) { $modelArgs += @("--model-a", $ModelA) }
 if ($ModelB) { $modelArgs += @("--model-b", $ModelB) }
 
 $env:NBA_ANALYSIS_DB = "analysis_b.sqlite"
+# 实测 GLM 采样偶发 >90s（默认超时），会触发内部 6 次重试，一次采样能烧到 7 分钟。
+# 给 B 轮放宽到 150s，让它一次跑完而不是反复重试。
+$env:LLM_TIMEOUT = "150"
 & python run_live.py --arm b @modelArgs *>> $logPath
 $code = $LASTEXITCODE
 $end  = Get-Date
