@@ -236,6 +236,10 @@ def args_acc():
                     help="实验分组：a=主报告（06:32，老参数）；"
                          "b=实验组（同时点，离散度校准+球员修正），"
                          "报告/结果文件与 A 完全隔离")
+    ap.add_argument("--model-a", default=None,
+                    help="覆盖抽取模型（仅本次运行；默认取 .env 的 MODEL_A）")
+    ap.add_argument("--model-b", default=None,
+                    help="覆盖判断模型（仅本次运行；默认取 .env 的 MODEL_B）")
     ap.add_argument("--model-weight", type=float, default=0.20,
                     help="融合时模型权重（0-1；市场占 1-w。2026-11-23 观察周结论："
                          "Brier 随权重单调变差，由 0.30 再降至 0.20）")
@@ -291,6 +295,13 @@ def _run(args: argparse.Namespace) -> int:
         print(f"ANALYSIS EMPTY: {e}\n  -> no predictions produced, no fake data used. "
               f"note written to {path}")
         return 2
+    # 模型覆盖（按 A/B 分组用不同模型）；放在 pick_llm 之后，
+    # 以免 --fake-llm 把模型名改成 fake-model 后又被这里覆盖。
+    if getattr(args, "model_a", None):
+        pipe.MODEL_A = args.model_a
+    if getattr(args, "model_b", None):
+        pipe.MODEL_B = args.model_b
+    print(f"models: A={pipe.MODEL_A} / B={pipe.MODEL_B}")
     store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
     provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
     # A/B 实验分组：B 轮默认球员级基线，且报告/结果/预测库全部分文件隔离

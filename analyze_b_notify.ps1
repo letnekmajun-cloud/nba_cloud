@@ -9,8 +9,16 @@ $statusPath = "logs\analyze_b_status.txt"
 $logPath    = "logs\analyze_b.log"
 $start      = Get-Date
 
+# B 轮专用模型（留空 = 沿用 .env 里的 MODEL_A / MODEL_B，与 A 轮一致）
+# 注意：改这里会让 A/B 同时差两个变量（参数 + 模型），解读结果时要知道。
+$ModelA = ""
+$ModelB = ""
+$modelArgs = @()
+if ($ModelA) { $modelArgs += @("--model-a", $ModelA) }
+if ($ModelB) { $modelArgs += @("--model-b", $ModelB) }
+
 $env:NBA_ANALYSIS_DB = "analysis_b.sqlite"
-& python run_live.py --arm b *>> $logPath
+& python run_live.py --arm b @modelArgs *>> $logPath
 $code = $LASTEXITCODE
 $end  = Get-Date
 $mins = [int]($end - $start).TotalMinutes
