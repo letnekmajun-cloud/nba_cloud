@@ -11,11 +11,12 @@ $start      = Get-Date
 
 # B 轮专用模型（留空 = 沿用 .env 里的 MODEL_A / MODEL_B，与 A 轮一致）
 # 注意：改这里会让 A/B 同时差两个变量（参数 + 模型），解读结果时要知道。
-# 选型记录（2026-11-30 实测）：
-#   zai-org/glm-5.3       真实 prompt 下每次 >90s 超时，重试 5 次全失败 —— 不可用
-#   z-ai/glm-5.3-flashx   41~54s，3/3 首次通过 schema —— 采用
+# 选型记录（2026-11-30 实测，真实 build_user_b prompt）：
+#   zai-org/glm-5.3       每次 >90s 超时，重试 5 次全失败 —— 不可用
+#   z-ai/glm-5.3-flashx   41~54s，合规但偶发 450s 卡顿，单场约 13 分钟
+#   gpt-6.1-terra         约 9s，5/5 一次通过 schema，推理遵守"不重复计价" —— 采用
 $ModelA = ""
-$ModelB = "z-ai/glm-5.3-flashx"
+$ModelB = "gpt-6.1-terra"
 $modelArgs = @()
 if ($ModelA) { $modelArgs += @("--model-a", $ModelA) }
 if ($ModelB) { $modelArgs += @("--model-b", $ModelB) }
