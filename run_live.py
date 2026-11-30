@@ -343,6 +343,9 @@ def _run(args: argparse.Namespace) -> int:
     for r in rows:
         # 每场用自己的处理时刻取数：轮到谁就用当时最新的伤停报告/盘口（不使用未来数据）
         now = datetime.now(timezone.utc)
+        # 每场重置限速兜底：上一场若切到 fallback，这一场回到主模型
+        if hasattr(llm, "begin_game"):
+            llm.begin_game()
         meta = dict(meta_base)
         meta["data_ts"] = _data_ts(store)
         game = pipe.Game(game_id=r["game_id"], home=r["home"], away=r["away"],
@@ -364,6 +367,13 @@ def _run(args: argparse.Namespace) -> int:
         try:
             result = pipe.run_snapshot(llm, provider, baseline, game, now)
             result["model_weight"] = args.model_weight   # 存档点时权重，便于分时代归因
+            # 本场是否触发限速兜底（报告里要显式标出，否则会误以为用的是主模型）
+            if getattr(llm, "rate_limit_fallback_used", False):
+                meta["model_b"] = (f"{pipe.MODEL_B} → {llm.fallback_model}"
+                                   f"（本场限速兜底）")
+                result["llm_fallback"] = True
+                print(f"  ⚠️ 本场限速兜底：判断模型临时改用 {llm.fallback_model}"
+                      f"（下一场切回 {pipe.MODEL_B}）")
             try:
                 from nba_data.injury_value import adjusted_value_diff
                 result["injury_value_diff"], _ = adjusted_value_diff(

@@ -521,15 +521,15 @@ class TestPlayerBaseline(unittest.TestCase):
 
 
 class TestRateLimitFallback(unittest.TestCase):
-    """429 限速 -> 本次运行余下调用粘滞改用兜底模型。"""
+    """429 限速：先同模型重试 3 次，仍限速则本场改走兜底，下一场自动切回。"""
 
     def _client(self):
         c = pipe.LLMClient(base_url="http://127.0.0.1:9/v1", api_key="dummy",
-                           retries=3)
+                           retries=6)
         c.fallback_model = "deepseek/deepseek-v4-pro"
         return c
 
-    def test_429_switches_to_fallback_stickily(self):
+    def test_switches_only_after_three_429s(self):
         c = self._client()
         seen = []
 
@@ -540,13 +540,44 @@ class TestRateLimitFallback(unittest.TestCase):
             return '{"ok":1}'
 
         c._call = fake_call
-        self.assertEqual(c.chat("gpt-6.1-terra", [], 0.0), '{"ok":1}')
+        c.begin_game()
+        with mock.patch("time.sleep"):
+            out = c.chat("gpt-6.1-terra", [], 0.0)
+        self.assertEqual(out, '{"ok":1}')
+        # 主模型连续 3 次 429 后才切兜底
+        self.assertEqual(seen.count("gpt-6.1-terra"), 3)
+        self.assertEqual(seen.count("deepseek/deepseek-v4-pro"), 1)
+        self.assertTrue(c.rate_limit_fallback_used)
         self.assertEqual(c.last_model_used, "deepseek/deepseek-v4-pro")
-        self.assertEqual(c._switched["gpt-6.1-terra"], "deepseek/deepseek-v4-pro")
-        # 第二次调用同一个原模型：直接走兜底，不再请求原模型
-        self.assertEqual(c.chat("gpt-6.1-terra", [], 0.0), '{"ok":1}')
-        self.assertEqual(seen.count("gpt-6.1-terra"), 1)
-        self.assertEqual(seen.count("deepseek/deepseek-v4-pro"), 2)
+
+    def test_next_game_reverts_to_primary(self):
+        c = self._client()
+        seen = []
+        state = {"rl": True}
+
+        def fake_call(model, messages, temperature):
+            seen.append(model)
+            if model == "gpt-6.1-terra" and state["rl"]:
+                raise pipe.LLMHTTPError(429, "rate limited")
+            return '{"ok":1}'
+
+        c._call = fake_call
+        c.begin_game()
+        with mock.patch("time.sleep"):
+            c.chat("gpt-6.1-terra", [], 0.0)      # 本场：3 次后切兜底
+        self.assertEqual(seen.count("gpt-6.1-terra"), 3)
+        # 同一场内后续调用直接用兜底，不再碰主模型
+        c.chat("gpt-6.1-terra", [], 0.0)
+        self.assertEqual(seen.count("gpt-6.1-terra"), 3)
+
+        # 下一场：限速已解除，begin_game 清场 -> 回到主模型
+        state["rl"] = False
+        c.begin_game()
+        seen.clear()
+        with mock.patch("time.sleep"):
+            c.chat("gpt-6.1-terra", [], 0.0)
+        self.assertEqual(seen, ["gpt-6.1-terra"])
+        self.assertFalse(c.rate_limit_fallback_used)
 
     def test_non_429_error_does_not_switch(self):
         c = self._client()
@@ -555,9 +586,10 @@ class TestRateLimitFallback(unittest.TestCase):
             raise pipe.LLMHTTPError(500, "boom")
 
         c._call = fake_call
-        with self.assertRaises(pipe.LLMHTTPError):
+        c.begin_game()
+        with mock.patch("time.sleep"), self.assertRaises(pipe.LLMHTTPError):
             c.chat("gpt-6.1-terra", [], 0.0)
-        self.assertEqual(c._switched, {})
+        self.assertEqual(c._game_switch, {})
 
     def test_no_switch_when_already_fallback(self):
         c = self._client()
@@ -566,9 +598,10 @@ class TestRateLimitFallback(unittest.TestCase):
             raise pipe.LLMHTTPError(429, "rate limited")
 
         c._call = fake_call
-        with self.assertRaises(pipe.LLMHTTPError):
+        c.begin_game()
+        with mock.patch("time.sleep"), self.assertRaises(pipe.LLMHTTPError):
             c.chat("deepseek/deepseek-v4-pro", [], 0.0)
-        self.assertEqual(c._switched, {})
+        self.assertEqual(c._game_switch, {})
 
 
 class TestProbTemp(unittest.TestCase):

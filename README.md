@@ -194,10 +194,12 @@ B 轮参数通过 `PlayerBaseline(shrink=1.0, prob_temp=1.7)` 传入。
 自 2026-11-30 起 **A、B 两轮都用 `gpt-6.1-terra`**（`.env` 的 `OPENCODE_MODEL_B`），
 抽取仍用便宜的 `deepseek-v4.1-flash-fast`。
 
-**限速兜底**：`LLMClient` 遇到 429 立即把该模型本次运行余下的调用粘滞切到
-`FALLBACK_MODEL`（`.env` 的 `OPENCODE_FALLBACK_MODEL` = `deepseek/deepseek-v4-pro`），
-并继续当前请求。审计库 `llm_calls.model` 记的是**实际使用的模型**，事后能看出
-哪些场次走了兜底。
+**限速兜底（每场一次，不跨场）**：某模型连续 **3 次** 429 后，**本场比赛**余下调用
+改走 `FALLBACK_MODEL`（`.env` 的 `OPENCODE_FALLBACK_MODEL` =
+`deepseek/deepseek-v4-pro`）；下一场开始时 `LLMClient.begin_game()` 自动切回主模型。
+报告第三节会标出 `gpt-6.1-terra → deepseek/deepseek-v4-pro（本场限速兜底）`，
+`llm_calls.model` 记的是**实际使用的模型**，事后可查。
+非 429 的瞬时错误（5xx）仍按原样在同模型上重试 + 指数退避。
 
 **注意**：B 轮同时差两个变量（离散度校准 + 球员伤停修正），赢了也无法归因。
 
