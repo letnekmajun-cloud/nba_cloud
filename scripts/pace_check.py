@@ -58,7 +58,7 @@ def _markdown(n, k, am, bm, at, bt, t1, t2, verdict) -> str:
            f"| A 原始得分（现状） | {am:.2f} | {at:.2f} |",
            f"| B 回合效率 | {bm:.2f} | {bt:.2f} |", "",
            f"配对检验：让分 t={t1:+.2f}，总分 t={t2:+.2f}；"
-           f"判据 t < -1.96 ⇒ **{verdict}**", ""]
+           f"判据 t < -1.96 => **{verdict}**", ""]
     # 趋势：最近若干次
     if os.path.exists(HISTORY):
         with open(HISTORY, encoding="utf-8") as f:
@@ -75,6 +75,13 @@ def _markdown(n, k, am, bm, at, bt, t1, t2, verdict) -> str:
 
 
 def main() -> None:
+    # 周报通过 cmd 管道调用本脚本，Windows 控制台默认 GBK：遇到无法编码的字符
+    # 直接抛 UnicodeEncodeError 会把整段周报打断。这里降级替换，永不崩溃。
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="nba.sqlite")
     ap.add_argument("--since", default="2026-10-20")
@@ -83,6 +90,9 @@ def main() -> None:
     ap.add_argument("--record", action="store_true",
                     help="把本次结果追加到 pace_check_history.csv（周报用）")
     ap.add_argument("--md", action="store_true", help="输出 Markdown（周报用）")
+    ap.add_argument("--md-out", default=None,
+                    help="把 Markdown 写入该文件（UTF-8）。周报用这个，"
+                         "避免 Windows 管道编码不一致导致乱码")
     args = ap.parse_args()
 
     con = sqlite3.connect(args.db)
@@ -168,6 +178,14 @@ def main() -> None:
     if args.record:
         _record(n, st.mean(errA), st.mean(errB), st.mean(errTA), st.mean(errTB), t1)
 
+    if args.md_out:
+        body = _markdown(n, k, st.mean(errA), st.mean(errB), st.mean(errTA),
+                         st.mean(errTB), t1, t2, verdict)
+        with open(args.md_out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(body + "\n")
+        print(f"markdown -> {args.md_out} (n={n}, t={t1:+.2f})")
+        return
+
     if args.md:
         print(_markdown(n, k, st.mean(errA), st.mean(errB), st.mean(errTA),
                         st.mean(errTB), t1, t2, verdict))
@@ -181,7 +199,7 @@ def main() -> None:
     print(f"  让分 |误差| 差 {m1:+.3f}  标准误 {se1:.3f}  t={t1:+.2f}")
     print(f"  总分 MSE 差    {m2:+.3f}  标准误 {se2:.3f}  t={t2:+.2f}")
     print(f"\n判定：需让分 t < -1.96 才显著优于现状（当前 n={n}）")
-    print(f"  ⇒ {verdict}")
+    print(f"  => {verdict}")
     if args.record:
         print(f"  （已记录到 {HISTORY}）")
 

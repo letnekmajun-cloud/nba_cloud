@@ -9,7 +9,13 @@ Add-Type -AssemblyName PresentationFramework
 & cmd /c 'python -m nba_data.grading --weekly' | Out-String
 
 # 附录：回合效率模型每周复检（记录 t 值趋势，判据 t < -1.96 才接入）
-$pace = & cmd /c 'python scripts\pace_check.py --record --md 2>&1' | Out-String
+# 走文件而不是管道：cmd 管道的编码取决于控制台代码页，中文字符串会乱码或抛
+# UnicodeEncodeError。这里 python 直接写 UTF-8 文件，PowerShell 显式按 UTF-8 读。
+$paceFile = "logs\pace_check_section.md"
+if (Test-Path $paceFile) { Remove-Item $paceFile -Force }
+& cmd /c 'python scripts\pace_check.py --record --md-out logs\pace_check_section.md 2>&1' | Out-Null
+$pace = ""
+if (Test-Path $paceFile) { $pace = Get-Content $paceFile -Encoding UTF8 -Raw }
 
 $today = Get-Date -Format "yyyy-MM-dd"
 $reportPath = "reports\weekly_$today.md"
