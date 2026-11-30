@@ -142,10 +142,17 @@ A 轮（06:32）保持上面的老办法，**仍是主报告**；B 轮（07:00�
 | 预测库 | `analysis.sqlite` | `analysis_b.sqlite` |
 | 结果 | `results.jsonl` | `results_b.jsonl` |
 | 锁 | `run_live.lock` | `run_live_b.lock` |
-| 弹窗 | 有 | 无（A 仍是主报告） |
+| 弹窗 | 有（模态） | 无（仅气泡通知） |
 
 对比工具：`python scripts/ab_compare.py` —— 只比较两轮**共同覆盖**的比赛，
 输出胜率 Brier / 让分 MAE / 与市场分歧。样本 ≥30 场且 B 持续更优才考虑切换。
+
+**B 轮怎么知道跑完了**：全程静默（无控制台窗口、无弹窗），结束时有三种查看方式——
+1. Windows 通知区**气泡提醒**（不阻塞，十几秒后自动消失）
+2. `logs\analyze_b_status.txt` 一行状态：结束时刻 / 完成或异常 / 用时 / 覆盖场次与下注条数 / 报告路径
+3. 数据面板顶部「分析任务状态」表，A、B 两行并列（`daily_kickoff` 每次刷新）
+
+A 轮跑完照旧弹模态框（它是主报告），同样写 `logs\analyze_a_status.txt` 供面板读取。
 
 ### 三项方法学检验（2026-11-29，全部未通过，故未接入）
 

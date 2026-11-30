@@ -223,6 +223,16 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
     n_results = con.execute("SELECT COUNT(*) FROM results").fetchone()[0]
 
     # ---- 总览 ----
+    def _status(name: str) -> str:
+        try:
+            with open(os.path.join("logs", name), encoding="utf-8-sig") as f:
+                line = f.readline().strip()
+            return _esc(line) if line else "尚未运行"
+        except OSError:
+            return "尚未运行"
+
+    a_status = _status("analyze_a_status.txt")
+    b_status = _status("analyze_b_status.txt")
     chips = "".join(f'<span class="chip">{_esc(k)}：{_esc(v)}</span>' for k, v in [
         ("上次采集", _bj(meta_val("last_collect")) + " BJ"),
         ("盘口更新", _bj(mk_ts) + " BJ"),
@@ -258,6 +268,11 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 
     overview = f"""
 <section id="overview">
+<h2>分析任务状态</h2>
+<table><tr><th>任务</th><th>最近一次运行</th></tr>
+<tr><td><b>A 轮 06:32</b>（主报告）</td><td>{a_status}</td></tr>
+<tr><td>B 轮 07:00（实验）</td><td>{b_status}</td></tr>
+</table>
 <h2>数据新鲜度</h2><div>{chips}</div>
 <div class="grid">
 <div class="card"><h2>即将开赛（未来 15 场，客/主赔率）</h2>

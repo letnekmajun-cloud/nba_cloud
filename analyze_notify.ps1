@@ -7,10 +7,12 @@ if (-not (Test-Path logs)) { New-Item -ItemType Directory -Path logs | Out-Null 
 Add-Type -AssemblyName PresentationFramework
 
 # ---- 1. 跑分析：开一个带标题的实时控制台窗口滚动显示明细（process visible）----
+$startA = Get-Date
 $py = "C:\Users\cn1st\AppData\Local\Programs\Python\Python314\python.exe"
 $inner = "/c chcp 65001 >nul && title NBA 自动分析 && `"$py`" run_live.py"
-Start-Process -FilePath "cmd.exe" -ArgumentList $inner `
-    -WorkingDirectory "C:\nba_forecast" -WindowStyle Normal -Wait | Out-Null
+$proc = Start-Process -FilePath "cmd.exe" -ArgumentList $inner `
+    -WorkingDirectory "C:\nba_forecast" -WindowStyle Normal -Wait -PassThru
+$codeA = $proc.ExitCode
 
 # ---- 2b. 自动对账此前批次（比分已在库的完结比赛）----
 $recordLine = & cmd /c 'python -m nba_data.grading --summary-ascii' | Out-String
@@ -38,6 +40,17 @@ $msg = "NBA 自动分析完成（$(Get-Date -Format 'HH:mm'))`n`n$reportLine`n" 
        "此前战绩：$recordLine`n" +
        "报告文件：$reportPath`n`n要现在打开完整报告吗？"
 Write-Output $msg | Out-File -FilePath "logs\notify.log" -Append -Encoding utf8
+
+# ---- 4. 记录本次运行状态（数据面板「分析任务状态」据此显示）----
+$endA = Get-Date
+$durA = $endA - $startA
+$verdictA = if ($codeA -eq 0) { "完成" } else { "异常(退出码 $codeA)" }
+$flatA = $reportLine -replace "\r?\n", "；"
+$tsA = $endA.ToString("yyyy-MM-dd HH:mm:ss")
+$minsA = [int]$durA.TotalMinutes
+$secsA = $durA.Seconds
+$statusA = "$tsA | $verdictA | 用时 $minsA 分 $secsA 秒 | $flatA | $reportPath"
+Set-Content -Path "logs\analyze_a_status.txt" -Value $statusA -Encoding UTF8
 
 $ans = [System.Windows.MessageBox]::Show($msg, "NBA 预测系统 · 06:32 报告", 'YesNo', 'Information')
 if ($ans -eq 'Yes' -and (Test-Path $reportPath)) {
