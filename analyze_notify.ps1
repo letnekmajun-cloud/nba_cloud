@@ -19,11 +19,14 @@ $recordLine = & cmd /c 'python -m nba_data.grading --summary-ascii' | Out-String
 if ($recordLine) { $recordLine = ($recordLine -split "`r?`n" | Select-String 'RECORD').Line }
 
 # ---- 3. 汇总今日报告 ----
-$today = Get-Date -Format "yyyy-MM-dd"
+# 报告按【美东日期】命名（run_live 用 in_et(now)）：07:02 北京 = 前一天 18:02 美东，
+# 用北京日期去找会差一天、永远找不到（2026-12-01 起弹窗一直误报"未生成"）。
+$today = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+             (Get-Date), 'Eastern Standard Time').ToString("yyyy-MM-dd")
 $reportPath = "reports\analysis_$today.md"
 $nGames = 0
 $nBets = 0
-$reportLine = "今日尚未生成报告（可能今天没有 36h 窗口内的比赛，属正常）"
+$reportLine = "报告未找到：$reportPath（当日窗口内可能确实没有比赛）"
 if (Test-Path $reportPath) {
     $text = (Get-Content $reportPath -Encoding UTF8 -Raw)
     $nGames = ([regex]::Matches($text, "^## ", [System.Text.RegularExpressions.RegexOptions]::Multiline)).Count
@@ -44,7 +47,9 @@ Write-Output $msg | Out-File -FilePath "logs\notify.log" -Append -Encoding utf8
 # ---- 4. 记录本次运行状态（数据面板「分析任务状态」据此显示）----
 $endA = Get-Date
 $durA = $endA - $startA
-$verdictA = if ($codeA -eq 0) { "完成" } else { "异常(退出码 $codeA)" }
+$verdictA = if ($null -eq $codeA) { "未启动" }
+            elseif ($codeA -eq 0) { "完成" }
+            else { "异常(退出码 $codeA)" }
 $flatA = $reportLine -replace "\r?\n", "；"
 $tsA = $endA.ToString("yyyy-MM-dd HH:mm:ss")
 $minsA = [int]$durA.TotalMinutes

@@ -21,15 +21,21 @@ $env:NBA_ANALYSIS_DB = "analysis_b.sqlite"
 # 实测 GLM 采样偶发 >90s（默认超时），会触发内部 6 次重试，一次采样能烧到 7 分钟。
 # 给 B 轮放宽到 150s，让它一次跑完而不是反复重试。
 $env:LLM_TIMEOUT = "150"
-& python run_live.py --arm b @modelArgs *>> $logPath
+# 注意：这里不要再用 *>> 重定向到 $logPath —— run_live_b.bat 已经把本脚本的输出
+# 重定向进 logs\analyze_b.log，父进程占着句柄，子进程再写同一文件会 IOException
+# 导致 python 根本起不来（2026-12-01/02 两天就是这么静默失败的）。
+& python run_live.py --arm b @modelArgs
 $code = $LASTEXITCODE
 $end  = Get-Date
 $mins = [int]($end - $start).TotalMinutes
 $secs = [int]($end - $start).TotalSeconds % 60
 
-$today  = Get-Date -Format "yyyy-MM-dd"
+# 报告按【美东日期】命名（run_live 用 in_et(now)），这里必须跟着换算，
+# 否则 07:02 北京 = 前一天 18:02 美东，文件名差一天，永远找不到。
+$today  = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+              (Get-Date), 'Eastern Standard Time').ToString("yyyy-MM-dd")
 $report = "reports_b\analysis_$today.md"
-$note   = "今日无窗口内比赛或报告未生成"
+$note   = "报告未生成：$report"
 if (Test-Path $report) {
     $text = Get-Content $report -Encoding UTF8 -Raw
     $nGames = ([regex]::Matches($text, "^## ", [System.Text.RegularExpressions.RegexOptions]::Multiline)).Count
@@ -38,7 +44,9 @@ if (Test-Path $report) {
     if ($text -match '(?m)^# 分析为空') { $note = "分析为空（未生成预测）" }
 }
 
-$verdict = if ($code -eq 0) { "完成" } else { "异常(退出码 $code)" }
+$verdict = if ($null -eq $code) { "未启动(python 未执行)" }
+           elseif ($code -eq 0) { "完成" }
+           else { "异常(退出码 $code)" }
 $ts   = $end.ToString("yyyy-MM-dd HH:mm:ss")
 $line = "$ts | $verdict | 用时 $mins 分 $secs 秒 | $note | $report"
 Set-Content -Path $statusPath -Value $line -Encoding UTF8
