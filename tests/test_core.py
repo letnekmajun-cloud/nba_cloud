@@ -19,7 +19,7 @@ os.environ["NBA_ANALYSIS_DB"] = os.path.join(_TMP, "analysis.sqlite")
 import collector  # noqa: E402
 import nba_llm_pipeline as pipe  # noqa: E402
 import run_live  # noqa: E402
-from nba_data import dashboard, espn, grading, merge_db, util  # noqa: E402
+from nba_data import alerts, dashboard, espn, grading, merge_db, util  # noqa: E402
 from nba_data.player_baseline import PlayerBaseline  # noqa: E402
 from nba_data.ratings import PowerRatingsBaseline  # noqa: E402
 from nba_data.store import Store  # noqa: E402
@@ -518,6 +518,51 @@ class TestPlayerBaseline(unittest.TestCase):
         loss = b.nominal_loss("AAA", "2026-11-20", tip)
         store.close()
         self.assertEqual(loss, 0.0)
+
+
+class TestCollectorAlerts(unittest.TestCase):
+    """连击告警必须按「轮」计数；弹窗不得阻塞采集进程。"""
+
+    def setUp(self):
+        self.store = Store(tmpdb("al.sqlite"))
+
+    def tearDown(self):
+        self.store.close()
+
+    def test_streak_counts_rounds_then_alerts_once(self):
+        thr = alerts.THRESH["players"]
+        with mock.patch.object(alerts, "_popup") as pop:
+            for _ in range(thr - 1):                 # 前 thr-1 轮失败：不告警
+                alerts.record(self.store, "players", 1, "CHI roster fetch failed")
+            self.assertEqual(pop.call_count, 0)
+            alerts.record(self.store, "players", 1, "CHI roster fetch failed")
+            self.assertEqual(pop.call_count, 1)      # 达阈值：弹一次
+            alerts.record(self.store, "players", 1, "CHI roster fetch failed")
+            self.assertEqual(pop.call_count, 1)      # 已提示过，不重复骚扰
+
+    def test_successful_round_clears_streak(self):
+        with mock.patch.object(alerts, "_popup"):
+            for _ in range(alerts.THRESH["players"]):
+                alerts.record(self.store, "players", 1, "boom")
+        self.assertGreaterEqual(int(self.store.meta("streak:players") or 0),
+                                alerts.THRESH["players"])
+        self.assertIsNone(alerts.record(self.store, "players", 0))
+        self.assertEqual(int(self.store.meta("streak:players") or 0), 0)
+        self.assertEqual(alerts.active(self.store), [])
+
+    def test_one_bad_round_cannot_reach_threshold(self):
+        """回归：过去按失败条目数累加，一轮 5 队失败就会误报。"""
+        with mock.patch.object(alerts, "_popup") as pop:
+            alerts.record(self.store, "players", 1, "CHI roster fetch failed")
+            self.assertEqual(pop.call_count, 0)
+            self.assertEqual(int(self.store.meta("streak:players")), 1)
+
+    def test_popup_does_not_block(self):
+        with mock.patch.object(alerts.subprocess, "Popen") as popen:
+            alerts._popup("msg", "title")
+        self.assertEqual(popen.call_count, 1)
+        args, kwargs = popen.call_args
+        self.assertIn("MessageBoxW", " ".join(args[0]))
 
 
 class TestRateLimitFallback(unittest.TestCase):

@@ -1,39 +1,55 @@
 """采集连击告警：同一源连续多轮失败/异常时屏幕弹窗 + 记录状态。
 
-- 弹窗是主通道：ctypes 原生 MessageBoxW（无边框置顶），非守护线程保活到用户点击
-- 状态存 meta 表：streak:<source>（连击计数）/ streak_last_error:<source>
+- 弹窗是主通道：**独立子进程**跑 ctypes MessageBoxW（无边框置顶）。
+  用独立进程而不是线程，是因为模态框会一直阻塞到用户点击；若在本进程内等，
+  定时采集会一直挂着（20 分钟一轮 + 任务时限 1h），后面的轮次全被拒。
+  经验教训：2026-11 曾因采集进程卡住不退，计划任务连续拒绝新实例 9.5 小时。
+- 状态存 meta 表：streak:<source>（连击轮数）/ streak_last_error:<source>
 - 恢复（某轮该源零失败）会清零并允许下一次再告警，避免"响一次就永远静音"
 - 归告警事件还写入 alert:<source>，status 与开机例行都会显示
 """
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
-import threading
 from datetime import datetime, timezone
 
 from nba_data.util import UTC, utc_iso
 
-# 各源告警阈值（连击次数；30 分钟一轮 → news/games ≈2.5 小时即可确认"不是抖动"）
+# 各源告警阈值（连续失败的**轮数**；采集 20 分钟一轮 → 5 轮 ≈ 100 分钟，
+# 用来区分"真故障"和"一次网络抖动"）
 THRESH: dict[str, int] = {"games": 5, "results": 5, "summaries": 5,
-                          "injuries": 8, "news": 5}
+                          "injuries": 8, "news": 5, "boxscores": 5,
+                          "teamstats": 5, "players": 5}
+
+# 子进程里执行的弹窗代码；消息作为 argv 传入，避免引号转义问题
+_POPUP_SNIPPET = (
+    "import ctypes, sys\n"
+    "ctypes.windll.user32.MessageBoxW(0, sys.argv[1], sys.argv[2], "
+    "0x30 | 0x40000 | 0x10000)\n"     # ICONWARNING | TOPMOST | SETFOREGROUND
+)
 
 
 def _popup(msg: str, title: str) -> None:
-    """非阻塞启动弹窗线程；非 daemon 线程让进程等到用户点击为止。
-    非 Windows（如 GitHub Actions）没有桌面：改为输出 Actions 错误注解，在运行页面可见。"""
+    """弹窗提醒，**不阻塞采集进程**。
+    非 Windows（如 GitHub Actions）没有桌面：改为输出 Actions 错误注解。"""
     if not sys.platform.startswith("win"):
         flat = msg.replace("\n", " ")
         print(f"::error title={title}::{flat}")
         return
+    exe = sys.executable
+    pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.isfile(pythonw):
+        exe = pythonw                      # 避免闪出控制台窗口
     try:
-        import ctypes
-        flags = 0x30 | 0x40000 | 0x10000    # ICONWARNING | TOPMOST | SETFOREGROUND
-        threading.Thread(
-            target=ctypes.windll.user32.MessageBoxW,
-            args=(0, msg, title, flags),
-            daemon=False,
-        ).start()
-    except Exception as e:                   # 无桌面/失败时降级为仅记录
+        subprocess.Popen(
+            [exe, "-c", _POPUP_SNIPPET, msg, title],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0x8)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200))
+    except Exception as e:                 # 弹窗失败不影响采集
         print(f"popup failed: {e} :: {title} :: {msg}")
 
 

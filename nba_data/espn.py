@@ -302,11 +302,9 @@ def parse_boxscore(summary: dict) -> list[dict]:
 
 
 def fetch_roster(team_espn_id: int) -> list[dict]:
-    """球队名单（含静态资料）。结构变化时不致命，返回空列表。"""
-    try:
-        d = json.loads(http_get(f"{BASE}/teams/{team_espn_id}/roster"))
-    except Exception:
-        return []
+    """球队名单（含静态资料）。网络/接口异常向上抛，由调用方记账；
+    返回空列表表示「接口通了但没拿到人」——这通常是接口改版的信号。"""
+    d = json.loads(http_get(f"{BASE}/teams/{team_espn_id}/roster"))
     return d.get("athletes") or []
 
 

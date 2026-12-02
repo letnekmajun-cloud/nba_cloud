@@ -284,9 +284,16 @@ def cmd_players(store: Store) -> None:
     print(f"players: {len(rows)} team(s)")
     total = 0
     for t in rows:
-        athletes = espn.fetch_roster(int(t["espn_id"]))
+        try:
+            athletes = espn.fetch_roster(int(t["espn_id"]))
+        except Exception as e:
+            # 把真实异常带出来：网络层(URLError/10061/SSL) 与接口改版要能区分开
+            _fail("players", f"players: {t['tricode']} roster fetch failed "
+                             f"({type(e).__name__}: {str(e)[:90]})")
+            continue
         if not athletes:
-            _fail("players", f"players: {t['tricode']} roster fetch failed")
+            _fail("players", f"players: {t['tricode']} roster empty "
+                             f"(HTTP OK 但无 athletes —— 疑似接口改版)")
             continue
         parsed = espn.parse_roster(athletes, t["tricode"])
         n = store.upsert_players(parsed, utc_iso(datetime.now(timezone.utc)))
@@ -389,9 +396,12 @@ def main() -> None:
                 _fail(name, f"{name}: UNEXPECTED {type(e).__name__}: {e}")
         # 心跳：任何一次采集跑完后记录（status 自检看这里）
         store.set_meta("last_collect", utc_iso(datetime.now(timezone.utc)))
-        # 连击告警记账：只评估本次实际运行的源（一轮零失败会清零重启计数）
+        # 连击告警记账：只评估本次实际运行的源。
+        # 注意传的是「这一轮是否失败」(0/1)，不是失败条目数——STATS 对有些源是按
+        # 队/按场累计的（players 一轮 30 队，网络抖动一次就可能 5 队失败），
+        # 若按条目数累加会在一轮之内就凑满阈值，误报成"连续 5 轮失败"。
         for source in ran:
-            alerts.record(store, source, STATS.get(source, 0),
+            alerts.record(store, source, 1 if STATS.get(source, 0) else 0,
                           LAST_ERR.get(source, ""))
         n_alerts = len(alerts.active(store))
         if n_alerts:
