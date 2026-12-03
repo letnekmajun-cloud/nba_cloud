@@ -39,24 +39,32 @@ print(in_et(datetime.now(timezone.utc)).strftime("%Y-%m-%d"))
 PY
 )
 
-summary() {   # $1=标签 $2=退出码 $3=报告目录 $4=日志
-    local label=$1 code=$2 dir=$3 log=$4
+summary() {   # $1=标签 $2=退出码 $3=报告目录 $4=日志 $5=结果文件
+    local label=$1 code=$2 dir=$3 log=$4 res=$5
     local report="$dir/analysis_${et_date}.md"
-    local n=0 bets=0
-    if [ -f "$report" ]; then
-        n=$(grep -c '^## ' "$report" || true)
-        bets=$(grep -c 'Kelly 仓位' "$report" || true)
-        echo "$label 完成：覆盖 ${n} 场，下注建议 ${bets} 条（退出码 ${code}）"
-    else
+    if [ ! -f "$report" ]; then
         echo "$label 异常：报告未生成（退出码 ${code}），见 $log"
+        return
+    fi
+    local head="$label 覆盖 $(grep -c '^## ' "$report" || true) 场，下注建议 $(grep -c 'Kelly 仓位' "$report" || true) 条"
+    echo "$head"
+    # 每场的关键判断（完整报告 20-30 KB，推不进去，这里压缩）
+    if [ -f "$res" ]; then
+        python scripts/daily_digest.py --results "$res" --label "$label" \
+            --since "$et_date" --max-chars 700 2>/dev/null || true
     fi
 }
 
-msg="$(summary "A 轮(07:02)" "$code_a" reports logs/analyze_a.log)
-$(summary "B 轮(07:02)" "$code_b" reports_b logs/analyze_b.log)"
+# A/B 分成两条消息：企业微信 text 上限 2048 字节，合起来会超
+digest_a="$(summary "A 轮" "$code_a" reports logs/analyze_a.log results.jsonl)"
+digest_b="$(summary "B 轮" "$code_b" reports_b logs/analyze_b.log results_b.jsonl)"
 
-echo "$msg"
-python -m nba_data.notify "NBA 分析完成 ${et_date}" "$msg" || true
+echo "$digest_a"
+echo
+echo "$digest_b"
+
+python -m nba_data.notify "NBA 日报 A轮 ${et_date}" "$digest_a" || true
+python -m nba_data.notify "NBA 日报 B轮 ${et_date}" "$digest_b" || true
 
 # 任一轮异常就返回非零，便于 cron 邮件/监控发现问题
 [ "$code_a" -eq 0 ] && [ "$code_b" -eq 0 ]

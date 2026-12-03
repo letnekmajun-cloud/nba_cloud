@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -519,6 +520,56 @@ class TestPlayerBaseline(unittest.TestCase):
         loss = b.nominal_loss("AAA", "2026-11-20", tip)
         store.close()
         self.assertEqual(loss, 0.0)
+
+
+class TestDailyDigest(unittest.TestCase):
+    """日报摘要：从机器档 + 采集库拼出可推送的短文本。"""
+
+    def _fixture(self):
+        db = tmpdb("dg.sqlite")
+        store = Store(db)
+        store.con.execute(
+            "INSERT INTO games(game_id, tipoff_utc, home, away, venue, status) "
+            "VALUES(?,?,?,?,?,?)", ("g1", "2026-12-03T00:00:00+00:00",
+                                    "LAL", "BOS", "V", "final"))
+        store.con.execute(
+            "INSERT INTO market_quotes(game_id, book, fetched_at, home_odds, "
+            "away_odds) VALUES(?,?,?,?,?)",
+            ("g1", "x", "2026-12-03T00:00:00+00:00", 2.0, 1.8))
+        store.con.commit()
+        store.close()
+        res = tmpdb("dg.jsonl")
+        with open(res, "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "game_id": "g1", "as_of": "2026-12-03T07:02:00+00:00",
+                "baseline": {"home_win_prob": 0.40},
+                "prediction": {"home_win_prob": 0.45, "margin_mean": -3.0,
+                               "total_mean": 220.0},
+                "bets": [{"market": "total", "pick": "under", "odds": 1.9}],
+            }, ensure_ascii=False) + "\n")
+        return db, res
+
+    def test_digest_contains_game_and_bet(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))), "scripts"))
+        import daily_digest
+        db, res = self._fixture()
+        text = daily_digest.digest(res, db, "A 轮", None, 900)
+        self.assertIn("A 轮", text)
+        self.assertIn("波士顿凯尔特人@洛杉矶湖人", text)   # 客@主，中文全称
+        self.assertIn("主胜45%", text)
+        self.assertIn("市场", text)                   # devig 后的市场概率
+        self.assertIn("大小小", text)                 # 下注方向
+        self.assertIn("合计下注 1 条", text)
+
+    def test_digest_truncates(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))), "scripts"))
+        import daily_digest
+        db, res = self._fixture()
+        text = daily_digest.digest(res, db, "A 轮", None, 40)
+        self.assertLessEqual(len(text), 60)
+        self.assertIn("已截断", text)
 
 
 class TestNotify(unittest.TestCase):
