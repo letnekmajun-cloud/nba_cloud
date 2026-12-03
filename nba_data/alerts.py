@@ -33,10 +33,11 @@ _POPUP_SNIPPET = (
 
 def _popup(msg: str, title: str) -> None:
     """弹窗提醒，**不阻塞采集进程**。
-    非 Windows（如 GitHub Actions）没有桌面：改为输出 Actions 错误注解。"""
+    Windows 有桌面 → 独立子进程弹 MessageBox；
+    其它平台（VPS / GitHub Actions）→ 走 nba_data.notify 的推送渠道。"""
     if not sys.platform.startswith("win"):
-        flat = msg.replace("\n", " ")
-        print(f"::error title={title}::{flat}")
+        from nba_data import notify
+        notify.send(title, msg)
         return
     exe = sys.executable
     pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")

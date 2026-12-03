@@ -1,16 +1,10 @@
 name: nba-collect
 
+# 2026-12-04 起：采集与分析全部迁到 VPS（24/7 运行，无白天空窗），
+# 这里不再定时触发，只保留手动执行作为应急补采手段。
+#   Actions 页 → 本 workflow → Run workflow
 on:
-  schedule:
-    # 云端职责：覆盖本地关机窗口。北京 08:00-15:30 每 30 分钟一次
-    #   = UTC 00:00-07:30 = ET(EST) 19:00-次日 02:30，即晚间比赛时段到完赛后。
-    # 北京 15:30 之后到次日 08:00 由本地电脑（17:00 开机）的 nba_collect 接力。
-    # 北京时间固定为 UTC+8；美东 3 月切夏令时后 ET 比北京晚 12 小时，窗口随之偏移 1 小时，
-    # 届时按需调整 cron 的小时位。
-    # 共 16 次触发/天；数据库跨运行累积，单次约 1-2 分钟 ≈ 720-1000 分钟/月。
-    # 注意：GitHub 的 cron 不准点，高峰期可能延迟数十分钟。
-    - cron: "0,30 0-7 * * *"
-  workflow_dispatch:           # manual trigger (backfill / 改动验证)
+  workflow_dispatch:           # manual trigger (backfill / 应急补采)
 
 concurrency:
   group: nba-collect

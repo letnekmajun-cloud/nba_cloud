@@ -1,0 +1,24 @@
+# NBA 预测系统 · Linux (VPS) crontab 模板
+#
+# 用法：把下面几行合并进 `crontab -e`（或用 deploy/install.sh 自动装）。
+# 时区：本文件假定**系统时区为 UTC**。若你的 VPS 不是 UTC，
+#       请先 `sudo timedatectl set-timezone UTC`，否则下面所有时刻都会偏。
+#
+# 北京时间 = UTC+8（无夏令时）；美东时间在代码内部自行换算，不受系统时区影响。
+
+# ---- 采集：每 20 分钟一轮（全天不间断，VPS 上不再有白天空窗）----
+*/20 * * * * cd /opt/nba_forecast && ./run_collect.sh >> logs/collect.log 2>&1
+
+# ---- 分析：北京 07:02 = UTC 前一日 23:02 ----
+# A/B 两轮同时跑（同为 07:02），各自独立锁与输出目录。
+2 23 * * * cd /opt/nba_forecast && ./run_analyze.sh >> logs/analyze.log 2>&1
+
+# ---- 周报：北京周一 17:00 = UTC 周一 09:00 ----
+0 9 * * 1 cd /opt/nba_forecast && ./run_weekly.sh >> logs/weekly.log 2>&1
+
+# ---- 可选：数据面板（纯静态 HTML，不需要常驻）----
+# 分析结束后由 run_analyze.sh 自动刷新；也可手动：
+# cd /opt/nba_forecast && python -m nba_data.dashboard
+
+# ---- 可选：每日一次推 nba.sqlite 到 data 分支做灾备 ----
+# 30 3 * * * cd /opt/nba_forecast && ./deploy/backup_to_git.sh >> logs/backup.log 2>&1

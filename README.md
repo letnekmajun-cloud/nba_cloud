@@ -222,6 +222,50 @@ B 轮参数通过 `PlayerBaseline(shrink=1.0, prob_temp=1.7)` 传入。
 
 B 轮每天跑完会自动结算自己的账本（`analysis_b.sqlite`），周报再汇总一次。
 
+### 部署：Windows 本地 / Linux VPS 两套等价实现
+
+Python 部分（采集、解析、评级、报告、结算、面板）跨平台，约 4400 行；
+Windows 专属的只有约 240 行 .bat/.ps1（定时 + 弹窗 + 同步）。两套入口功能一一对应：
+
+| 功能 | Windows | Linux / VPS |
+|---|---|---|
+| 采集（每 20 分钟） | `run_collect.bat` → 计划任务 | `run_collect.sh` → cron |
+| 分析（北京 07:02，A+B 同时） | `run_analyze.bat` + `run_live_b.bat` | `run_analyze.sh`（两轮并行） |
+| 周报（周一 17:00） | `run_weekly.bat` | `run_weekly.sh` |
+| 通知 | 屏幕 MessageBox | `nba_data.notify`（webhook / Telegram / 日志） |
+| 云端数据 | `sync_cloud.bat` + data 分支合并 | 不需要（VPS 常驻，库在本地盘） |
+
+**VPS 安装**（Ubuntu/Debian，系统时区必须是 UTC）：
+
+```bash
+git clone <repo> /opt/nba_forecast && cd /opt/nba_forecast
+cp deploy/nba.env.example .env && chmod 600 .env   # 填 LLM_API_KEY 与通知渠道
+bash deploy/install.sh                              # 建 venv、装依赖、跑测试、写 crontab
+./run_collect.sh                                    # 首次拉数据（2-3 分钟）
+```
+
+`deploy/crontab.txt` 的时刻按 **UTC** 写：北京 07:02 = 前一日 23:02 UTC，
+周一 17:00 北京 = 周一 09:00 UTC。系统时区不是 UTC 时 `install.sh` 会拒绝安装。
+
+**通知**（VPS 无桌面，替代 MessageBox）：填 `NOTIFY_WEBHOOK_URL`（通用 JSON POST，
+适配 Slack/Discord/飞书/企业微信/Server酱）或 `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`。
+都不填时只写 `logs/notify_out.log`，不推送也不报错。
+
+`*.sh` 在 `.gitattributes` 里锁定 LF —— 否则 Linux 检出会因 CRLF 报
+`bad interpreter`。
+
+### 从 Windows 迁到 VPS 的步骤
+
+1. 本地停止计划任务：`schtasks /end /tn nba_collect` 等（避免两边同时写库）
+2. 传数据：`nba.sqlite`、`analysis.sqlite`、`analysis_b.sqlite`、`llm_calls.sqlite`
+   到 VPS 的项目根目录（共约 73 MB），可选带上 `reports/`、`reports_b/` 历史
+3. VPS 上 `bash deploy/install.sh`，把 `.env` 从本地复制过去（改 `NBA_ANALYSIS_DB_B` 等项）
+4. 手动跑一次 `./run_analyze.sh` 验证，确认 `reports[_b]/analysis_<ET日期>.md` 生成
+5. 确认无误后，Windows 侧的计划任务全部禁用（`schtasks /change /tn <name> /disable`）
+
+GitHub Actions 的定时采集已停（`.github/workflows/collect.yml` 只保留
+`workflow_dispatch`），需要应急补采时手动 Run workflow 即可。
+
 ### 三项方法学检验（2026-11-29，全部未通过，故未接入）
 
 依据外部文献建议做了三次样本外检验，结论都是**不改**——先有证据再上线：

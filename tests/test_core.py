@@ -521,6 +521,49 @@ class TestPlayerBaseline(unittest.TestCase):
         self.assertEqual(loss, 0.0)
 
 
+class TestNotify(unittest.TestCase):
+    """VPS 没有桌面：通知要能走 webhook/Telegram，都没有就落日志且不报错。"""
+
+    def test_no_channel_logs_only(self):
+        from nba_data import notify
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("NOTIFY_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+                os.environ.pop(k, None)
+            with mock.patch.object(notify, "LOG_PATH", tmpdb("n.log")):
+                sent = notify.send("t", "body")
+        self.assertEqual(sent, [])
+
+    def test_webhook_channel_used(self):
+        from nba_data import notify
+        with mock.patch.dict(os.environ, {"NOTIFY_WEBHOOK_URL": "https://example.test/h"}):
+            with mock.patch.object(notify, "_post") as post, \
+                 mock.patch.object(notify, "LOG_PATH", tmpdb("n2.log")):
+                sent = notify.send("标题", "正文")
+        self.assertEqual(sent, ["webhook"])
+        self.assertEqual(post.call_count, 1)
+        self.assertIn("正文", str(post.call_args[0][1]))
+
+    def test_telegram_channel_used(self):
+        from nba_data import notify
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
+        with mock.patch.dict(os.environ, env):
+            os.environ.pop("NOTIFY_WEBHOOK_URL", None)
+            with mock.patch.object(notify, "_post") as post, \
+                 mock.patch.object(notify, "LOG_PATH", tmpdb("n3.log")):
+                sent = notify.send("t", "b")
+        self.assertEqual(sent, ["telegram"])
+        self.assertIn("sendMessage", post.call_args[0][0])
+
+
+class TestPidAlive(unittest.TestCase):
+    def test_self_is_alive(self):
+        self.assertTrue(run_live._pid_alive(os.getpid()))
+
+    def test_bogus_pid_is_dead(self):
+        self.assertFalse(run_live._pid_alive(0))
+        self.assertFalse(run_live._pid_alive(-1))
+
+
 class TestArmStats(unittest.TestCase):
     """A/B 判定口径：概率离散度 + 累计 ROI（不看 Brier）。"""
 

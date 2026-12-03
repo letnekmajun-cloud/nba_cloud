@@ -1,0 +1,3 @@
+# 部署脚本必须在任何平台检出后都是 LF，否则 Linux 上 bash 会报
+# "bad interpreter: /usr/bin/env: no such file or directory"
+*.sh text eol=lf

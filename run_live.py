@@ -185,6 +185,29 @@ def pick_baseline(store: Store, which: str, now: datetime, model_weight: float |
     return b, label
 
 
+def _pid_alive(pid: int) -> bool:
+    """跨平台的进程存活检测（锁文件里只存 pid）。"""
+    if pid <= 0:
+        return False
+    if sys.platform.startswith("win"):
+        try:
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if h:
+                k32.CloseHandle(h)
+                return True
+        except Exception:
+            return False
+        return False
+    try:
+        os.kill(pid, 0)          # 0 号信号只做存在性检查，不真的发信号
+    except ProcessLookupError:
+        return False
+    except PermissionError:      # 进程存在，只是不属于当前用户
+        return True
+    return True
+
+
 def main() -> None:
     # ---- 单实例互斥：定时任务与手动实例并发会竞态写同一批报告/结果文件 ----
     # A/B 两组各用独立锁文件：A 与 B 同一时点(06:32)同时跑（读同一只读库，
@@ -197,14 +220,7 @@ def main() -> None:
             pid = int(open(lock_path).read().strip())
         except (ValueError, OSError):
             pid = 0
-        alive = False
-        if pid > 0:
-            k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(0x1000, False, pid)      # PROCESS_QUERY_LIMITED_INFORMATION
-            if h:
-                k32.CloseHandle(h)
-                alive = True
-        if alive:
+        if _pid_alive(pid):
             print(f"another run_live instance is running (pid {pid}). exit.")
             return
     with open(lock_path, "w") as f:
