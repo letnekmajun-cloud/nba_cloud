@@ -1,0 +1,629 @@
+# 把 NBA 预测系统搬到 VPS 上 · 保姆级指南
+
+这份指南假设你**从来没碰过 Linux**。每一步都会说清楚：要敲什么、为什么敲、
+敲完应该看到什么、看不到怎么办。
+
+全程大约 40 分钟，其中一半时间是在等下载。
+
+---
+
+## 零、先搞清楚几个词
+
+| 词 | 大白话 |
+|---|---|
+| **VPS** | 一台放在机房里、永不关机的电脑，你花几美元一个月租它。你在自己电脑上远程控制它。 |
+| **SSH** | 「远程登录」的通道。用它你能在自己电脑上敲命令，实际执行的是那台远程电脑。 |
+| **终端 / 命令行** | 一个只有文字的黑色窗口，你打字、它执行。没有鼠标点击，全靠输入命令。 |
+| **cron** | Linux 自带的「定时闹钟」。你告诉它「每 20 分钟干一次某事」，它就一直照做，不用你管。 |
+| **路径** | 文件的位置，像 `C:\nba_forecast` 是 Windows 的写法，Linux 写成 `/opt/nba_forecast`。 |
+
+**本指南里所有 `代码块` 里的内容，都是要你原样敲进终端的**（除了以 `#` 开头的说明文字）。
+
+---
+
+## 一、买一台 VPS
+
+### 选什么配置
+
+| 项目 | 要求 | 说明 |
+|---|---|---|
+| 系统 | **Ubuntu 22.04 或 24.04** | 最常见，本指南全程按它写 |
+| 内存 | **1 GB 就够** | 程序很轻，主要吃内存的是 SQLite 和 PDF 解析 |
+| 硬盘 | **20 GB** | 现在数据库约 73 MB，每天增长几 MB，够用很久 |
+| 地区 | 新加坡 / 香港 / 日本 / 美国都行 | 主要看访问 ESPN 和你的 LLM 服务快不快 |
+
+便宜的 1 核 1G 方案（约 5 美元/月）完全够。别买太贵的，这套程序不挑机器。
+
+### 买完你会拿到三样东西
+
+1. **IP 地址**，形如 `123.45.67.89`
+2. **root 密码**，或者一个 SSH 密钥文件
+3. 可能还有 SSH 端口号（默认 22，有的服务商给别的）
+
+**把这三样记下来，下一步要用。**
+
+---
+
+## 二、从你的 Windows 连上去
+
+### 做法
+
+按 `Win + R`，输入 `cmd`，回车。会弹出一个黑色窗口。
+
+然后敲（把 IP 换成你自己的）：
+
+```bash
+ssh root@123.45.67.89
+```
+
+**这句话在干什么**：`ssh` 是远程登录程序，`root` 是要登录的用户名（Linux 的超级管理员），
+`@` 后面那串是那台机器的地址。
+
+### 第一次连接会问你
+
+```
+Are you sure you want to continue connecting (yes/no)?
+```
+
+输入 `yes` 回车。这是 SSH 在说「我没见过这台机器，你确定信任它吗」，第一次连都要确认一次。
+
+### 接着要密码
+
+```
+root@123.45.67.89's password:
+```
+
+**注意：输入密码时屏幕上什么都不显示**，不会出现 `***`。这是正常的，Linux 就是这样。
+照样敲完按回车即可。
+
+### 成功的样子
+
+你会看到类似：
+
+```
+Welcome to Ubuntu 24.04 LTS
+root@vps:~#
+```
+
+最后那个 `#` 号就是命令提示符，意思是「我在等你的命令」。
+
+> **以后每次要操作 VPS，都是这三步：开 cmd → ssh 登录 → 敲命令。**
+> 关掉这个窗口 = 断开连接，但 VPS 上的定时任务照常在跑。
+
+---
+
+## 三、把时区改成 UTC
+
+**这一步不能跳过。**
+
+程序内部按「北京时间」和「美东时间」算比赛日程，但**定时的钟（cron）是按服务器本地时间走的**。
+如果你的服务器是北京时间，而 crontab 里写的是 UTC 时刻，任务就会差 8 小时——预测会在下午跑。
+
+所以先把服务器时区统一成 UTC（世界标准时间），后面所有定时都以它为准。
+
+```bash
+timedatectl set-timezone UTC
+```
+
+**验证一下**：
+
+```bash
+date
+```
+
+应该输出带 `UTC` 字样，例如 `Wed Dec  3 10:30:00 UTC 2026`。
+如果还带 `CST` 或 `+0800`，说明没成功，重新执行上面那条。
+
+---
+
+## 四、装必备软件
+
+Ubuntu 刚装好是很干净的，需要先装几个基础工具。
+
+```bash
+apt update
+```
+
+**干什么**：刷新「软件清单」。就像手机应用商店先检查有没有新版本。
+会刷出一堆文字，正常。
+
+```bash
+apt install -y git python3 python3-venv python3-pip cron
+```
+
+**干什么**：一次装齐下面这些东西——
+
+| 装的东西 | 用途 |
+|---|---|
+| `git` | 从 GitHub 下载代码 |
+| `python3` | 运行程序（我们用的是 Python 写的） |
+| `python3-venv` | 给这个项目单独隔一个 Python 环境，不污染系统 |
+| `python3-pip` | 下载 Python 的第三方库 |
+| `cron` | 定时任务（闹钟） |
+
+`-y` 的意思是「所有询问都自动回答 yes」，省得它一条条问你。
+
+**验证**：
+
+```bash
+python3 --version
+```
+
+应该打印 `Python 3.10` 以上（Ubuntu 24.04 一般自带 3.12，够用）。
+
+---
+
+## 五、把代码下载到服务器
+
+### 先建一个放代码的目录
+
+```bash
+mkdir -p /opt
+```
+
+**干什么**：`/opt` 是 Linux 里约定俗成放「第三方软件」的地方。
+`-p` 表示「如果已经有了就别报错」。
+
+### 下载代码
+
+**先在你的 GitHub 上找到仓库地址**，形如：
+
+```
+https://github.com/letnekmajun-cloud/nba_cloud.git
+```
+
+然后：
+
+```bash
+cd /opt
+git clone https://github.com/letnekmajun-cloud/nba_cloud.git nba_forecast
+```
+
+**这两句在干什么**：
+
+- `cd /opt`：切换当前所在的目录（Change Directory），相当于在文件管理器里双击进某个文件夹
+- `git clone 地址 nba_forecast`：把网上那份代码下载下来，存成名为 `nba_forecast` 的文件夹
+
+**成功的样子**：最后会打印 `Resolving deltas: 100% ... done.`
+
+**验证**：
+
+```bash
+ls /opt/nba_forecast
+```
+
+会列出 `collector.py`、`run_live.py`、`README.md` 等一堆文件。看到它们就说明代码到位了。
+
+### 进入项目目录
+
+```bash
+cd /opt/nba_forecast
+```
+
+**重要**：后面几乎所有命令都要在这个目录里执行。如果中途你迷路了，敲
+`cd /opt/nba_forecast` 就能回来。
+
+提示符会变成：
+
+```
+root@vps:/opt/nba_forecast#
+```
+
+---
+
+## 六、配置密钥和通知
+
+程序运行需要两样东西：**LLM 的密钥**（做分析用）和**通知渠道**（发报告给你）。
+
+### 复制一份配置模板
+
+```bash
+cp deploy/nba.env.example .env
+```
+
+**干什么**：把模板文件复制成 `.env`。`.env` 是「环境变量文件」，
+里面存密钥这类不能公开的东西——它已经被 git 忽略，不会被上传到 GitHub。
+
+### 打开它来编辑
+
+```bash
+nano .env
+```
+
+**nano 是最简单的命令行文本编辑器**。用法只有几个：
+
+| 操作 | 怎么做 |
+|---|---|
+| 移动光标 | 用方向键 |
+| 修改文字 | 直接打字，跟记事本一样 |
+| 保存 | 按 `Ctrl + O`，然后按回车 |
+| 退出 | 按 `Ctrl + X` |
+
+### 填什么
+
+**① LLM 密钥**——从你 Windows 那台机器上照抄。
+如果你之前在本地跑过，`C:\nba_forecast\.env` 里就有现成的，把这几行复制过来：
+
+```ini
+LLM_API_KEY=你的密钥
+LLM_BASE_URL=https://api.commandcode.ai/provider/v1
+LLM_MODEL_A=deepseek/deepseek-v4.1-flash-fast
+LLM_MODEL_B=gpt-6.1-terra
+LLM_FALLBACK_MODEL=deepseek/deepseek-v4-pro
+```
+
+> 注意：本地那台用的是 `OPENCODE_` 前缀（`OPENCODE_API_KEY` 等），
+> 程序两种前缀都认。你直接用本地的原样内容也行，只要别漏了 `API_KEY`。
+
+**② Telegram 通知**（推荐，能收完整报告附件）
+
+先在 Telegram 里搜 **@BotFather**，跟它说 `/newbot`，按提示起个名字，
+它会给你一串 token，长这样：`7712345678:AAH...`
+
+填进 `.env`：
+
+```ini
+TELEGRAM_BOT_TOKEN=刚才那串 token
+```
+
+**chat_id 先空着**，下一步我们一起查。
+
+保存退出（`Ctrl+O` 回车，`Ctrl+X`）。
+
+### 查 chat_id
+
+**先打开 Telegram，找到你刚建的 bot，给它随便发一句话**（比如 `hi`）。
+
+然后回到服务器终端：
+
+```bash
+.venv/bin/python -m nba_data.notify --whoami
+```
+
+（如果这一步报「找不到 .venv」，说明虚拟环境还没建——第六章末尾会讲，你可以先跳到「九、初始化」跑完再回来。）
+
+它会列出：
+
+```
+找到以下 chat，把 id 填到 TELEGRAM_CHAT_ID：
+  123456789   YourName
+```
+
+把这串数字填回 `.env` 的 `TELEGRAM_CHAT_ID=`，再存一次。
+
+### 给配置文件上锁
+
+```bash
+chmod 600 .env
+```
+
+**干什么**：把权限改成「只有 root 能读」。
+里面是密钥，不能让别的用户看到。
+
+---
+
+## 七、初始化环境（一键脚本）
+
+前面配好了 `.env`，现在跑一个脚本把剩下的活干完：建虚拟环境、装依赖、跑一遍测试、装定时任务。
+
+```bash
+bash deploy/install.sh
+```
+
+**它会依次做这些事**，你可以对着看：
+
+| 步骤 | 在做什么 |
+|---|---|
+| 1 | 检查 python3 / git 在不在，版本够不够 |
+| 2 | 检查时区是不是 UTC（不是就退出，让你先改） |
+| 3 | 建 `.venv` 虚拟环境，装 `pdfplumber`、`pydantic`、`openai` |
+| 4 | 建 `logs`、`reports`、`reports_b`、`dashboard` 目录 |
+| 5 | 跑一遍单元测试（应该看到 `99 passed`） |
+| 6 | 把定时任务写进 crontab |
+
+**成功的样子**：最后会打印一段「下一步建议」。
+
+### 如果卡在 `pip install`
+
+国内网络装 Python 包可能很慢或超时。换成国内镜像：
+
+```bash
+.venv/bin/pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+.venv/bin/pip install "openai>=1.0" -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+然后再跑一次 `bash deploy/install.sh`（它会跳过已装好的部分）。
+
+---
+
+## 八、把 Windows 上的历史数据搬过来
+
+新装的服务器是**空数据库**。如果你想让历史预测记录延续（而不是从零开始），
+把本地这几个文件传上去。
+
+### 在你 Windows 的 cmd 里执行
+
+**注意：这一步不要在 SSH 里敲，要新开一个 Windows 的 cmd 窗口。**
+
+```bash
+scp C:\nba_forecast\nba.sqlite root@123.45.67.89:/opt/nba_forecast/
+```
+
+**干什么**：`scp` 是「跨机器复制文件」。前半段是本地文件，后半段是目标机器的位置。
+
+同样地，把另外三个也传过去：
+
+```bash
+scp C:\nba_forecast\analysis.sqlite root@123.45.67.89:/opt/nba_forecast/
+scp C:\nba_forecast\analysis_b.sqlite root@123.45.67.89:/opt/nba_forecast/
+scp C:\nba_forecast\llm_calls.sqlite root@123.45.67.89:/opt/nba_forecast/
+```
+
+每个文件都会问你密码，输入 root 密码即可。**传的时候要等一会儿**，55 MB 那个要几分钟。
+
+> **不想搬历史数据？** 那就跳过这一步。服务器会从今天开始积累，
+> 只是 A/B 对比的样本要重新攒。
+
+**传完之后**，回到 SSH 窗口（那个 `root@vps:/opt/nba_forecast#`）验证：
+
+```bash
+ls -lh *.sqlite
+```
+
+应该看到四个文件及其大小。`nba.sqlite` 约 55 MB 就对上了。
+
+---
+
+## 九、第一次手动跑一遍（重要）
+
+**别急着等定时任务**。先手动跑一次，确认整条链路通。
+
+### 第一步：采集数据
+
+```bash
+./run_collect.sh
+```
+
+**干什么**：跑一轮采集，从 ESPN 抓赛程、比分、伤停、新闻、球员名单。
+第一次会比较慢（要抓 30 支球队），2–3 分钟。
+
+**成功的样子**：最后几行类似
+`players: upserted 531 change(s); players table now has 532`
+
+### 第二步：跑一次分析
+
+```bash
+./run_analyze.sh
+```
+
+**干什么**：A/B 两轮同时分析今天的比赛，然后推送报告到 Telegram。
+
+**成功的样子**（大约 5–15 分钟后）：
+
+```
+A 轮 覆盖 8 场，下注建议 2 条
+· 孟菲斯灰熊@底特律活塞 | 主胜58% | 模型51%/市场59% | 净+3 | 总216
+...
+B 轮 覆盖 8 场，下注建议 1 条
+...
+sent to: telegram:document
+```
+
+**同时你的 Telegram 应该收到两条带附件的消息。**
+
+### 如果 Telegram 没收到
+
+单独测一次推送：
+
+```bash
+.venv/bin/python -m nba_data.notify "测试" "这是一条测试消息"
+```
+
+- 打印 `sent to: telegram` → 通了，分析那边可能没生成报告
+- 打印 `sent to: none (logged only)` → `.env` 里没配好
+- 打印一行红色报错 → 把报错发我，常见原因：
+  - `401 Unauthorized`：token 写错了
+  - `400 Bad Request: chat not found`：chat_id 错了，或者你**还没给 bot 发过消息**
+
+---
+
+## 十、确认定时任务装好了
+
+```bash
+crontab -l
+```
+
+**干什么**：列出当前所有定时任务。应该能看到四行：
+
+```
+*/20 * * * *  ... run_collect.sh      ← 每 20 分钟采集一次
+2 23 * * *    ... run_analyze.sh      ← 每天 UTC 23:02（北京次日 07:02）分析
+0 9 * * 1     ... run_weekly.sh       ← 每周一 UTC 09:00（北京 17:00）周报
+0 10 * * *    ... backup_to_git.sh    ← 每天 UTC 10:00（北京 18:00）备份
+```
+
+**这四行的时刻都是 UTC**，换算成北京时间就是：
+
+| 任务 | UTC | 北京时间 |
+|---|---|---|
+| 采集 | 每 20 分钟 | 每 20 分钟（不看时区） |
+| 分析 | 23:02 | **次日 07:02** |
+| 周报 | 周一 09:00 | **周一 17:00** |
+| 备份 | 10:00 | **18:00** |
+
+> 因为 UTC 比北京晚 8 小时，「UTC 23:02」其实是北京的「第二天早上 7:02」。
+
+---
+
+## 十一、关掉 Windows 上原来的定时任务
+
+**这一步别忘了。** 如果两边都在跑，会同时写数据库、互相打架。
+
+在你的 **Windows cmd** 里执行（不是 SSH 里）：
+
+```bash
+schtasks /change /tn nba_collect /disable
+schtasks /change /tn nba_analyze /disable
+schtasks /change /tn nba_analyze_b /disable
+schtasks /change /tn weekly_review /disable
+schtasks /change /tn daily_kickoff /disable
+```
+
+**干什么**：把本地这 5 个计划任务停掉。`/disable` 是禁用，随时能用 `/enable` 恢复。
+
+电脑本身照常用，只是不再自动采集和分析了。
+
+---
+
+## 十二、日常怎么查看
+
+### 看任务有没有在跑
+
+```bash
+tail -f logs/collect.log
+```
+
+**干什么**：`tail -f` 是「实时看文件末尾」。有新内容会自动滚出来。
+**按 `Ctrl + C` 退出**（这只退出查看，不影响程序）。
+
+### 看今天分析得怎么样
+
+```bash
+cat logs/analyze_a.log | tail -30
+```
+
+**干什么**：看 A 轮日志的最后 30 行。
+
+### 看数据面板
+
+```bash
+.venv/bin/python -m nba_data.dashboard
+```
+
+**干什么**：生成一个 `dashboard/index.html` 文件（数据面板，含 30 队档案、球员名单、赛程盘口）。
+生成后你可以在自己电脑上用 `scp` 把它下载下来，双击打开看：
+
+```bash
+# 在 Windows cmd 里执行
+scp root@123.45.67.89:/opt/nba_forecast/dashboard/index.html C:\Users\你的用户名\Desktop\
+```
+
+### 看最近的通知记录
+
+```bash
+tail -20 logs/notify_out.log
+```
+
+**干什么**：所有推送（成功或失败）都会在这里留一行。
+
+---
+
+## 十三、出问题怎么办
+
+### 分析没跑 / 没收到消息
+
+**第一步：看有没有报错**
+
+```bash
+tail -50 logs/analyze_a.log
+tail -50 logs/analyze_b.log
+```
+
+**第二步：看报告生成没**
+
+```bash
+ls -lh reports/ reports_b/
+```
+
+文件名是**美东日期**的。比如北京时间 12-04 早上 7 点，文件名会是 `2026-12-03.md`
+（因为那时美国还是 12 月 3 日傍晚）——**不是出错，是设计如此**。
+
+**第三步：看定时任务有没有执行**
+
+```bash
+grep CRON /var/log/syslog | tail -20
+```
+
+### 常见错误对照表
+
+| 现象 | 原因 | 怎么办 |
+|---|---|---|
+| `No such file or directory` 提到 `.venv/bin/python` | 虚拟环境没建 | 跑 `bash deploy/install.sh` |
+| `ModuleNotFoundError: No module named 'pdfplumber'` | 用了系统 python 而不是 `.venv` 里的 | 命令前加 `.venv/bin/`，或用 `./run_xxx.sh` 脚本 |
+| `another run_live instance is running` | 上一次还没跑完 | 等几分钟；确实卡死了就 `rm run_live*.lock` |
+| Telegram 401 | token 错 | 重新找 @BotFather 复制 |
+| Telegram `chat not found` | 没给 bot 发过消息，或 chat_id 错 | 先给 bot 发一句话，再跑 `--whoami` |
+| 采集日志里 `WinError 10061` / `handshake timed out` | 服务器访问 ESPN 不通 | 检查 VPS 商家是否限制出境，或换机房 |
+| 报告里说「分析为空」 | LLM 密钥没配好 | 检查 `.env` 的 `API_KEY` |
+
+### 磁盘满了
+
+```bash
+df -h /
+```
+
+看 `Use%` 那一列。超过 85% 就要清理了。最占地方的是：
+
+```bash
+# 看谁最占地方
+du -sh /opt/nba_forecast/*
+```
+
+`llm_calls.sqlite`（LLM 调用审计）会一直长，可以定期清空旧记录。
+
+---
+
+## 十四、以后要改代码怎么办
+
+如果你在本地改了代码并推送到 GitHub：
+
+```bash
+cd /opt/nba_forecast
+git pull
+```
+
+**干什么**：把服务器上的代码更新成 GitHub 上的最新版。
+
+**改完要重启吗？** 不用。下次定时任务自动用新代码。
+
+**但要注意**：如果改了依赖（`requirements.txt`），要重新装：
+
+```bash
+.venv/bin/pip install -r requirements.txt
+```
+
+---
+
+## 十五、最后检查清单
+
+部署完成后，对着这张表确认一遍：
+
+| 检查项 | 命令 | 期望结果 |
+|---|---|---|
+| 时区是 UTC | `date` | 带 `UTC` 字样 |
+| 代码在 | `ls /opt/nba_forecast/run_live.py` | 文件存在 |
+| 配置在 | `ls -l /opt/nba_forecast/.env` | 权限 `-rw-------` |
+| 依赖装好 | `.venv/bin/python -c "import pdfplumber"` | 无报错 |
+| 测试通过 | `.venv/bin/python -m pytest tests/ -q` | `99 passed` |
+| 数据库在 | `ls -lh nba.sqlite` | 有文件（55 MB 左右） |
+| 通知通 | `.venv/bin/python -m nba_data.notify "测试" "ok"` | `sent to: telegram` |
+| 定时任务在 | `crontab -l` | 四行任务 |
+| 本地已停 | Windows cmd: `schtasks /query /tn nba_collect` | 状态 `Disabled` |
+
+全部打勾，就完成了。第二天早上 7 点，你的 Telegram 会收到第一份自动报告。
+
+---
+
+## 附：这套东西到底在干什么（给非技术的你）
+
+如果你想知道每天发生了什么，一句话版本：
+
+1. **每 20 分钟**，程序去 ESPN 的公开接口拿：赛程、比分、盘口、伤停名单、新闻、球员数据
+2. **每天早上 7:02**，程序根据历史战绩算出一套「球队实力评分」，再让 AI 结合伤停和新闻做修正
+3. 把 AI 的判断和博彩市场的价格**按 2:8 的权重混合**
+4. 如果混合后的概率和市场价格差得够多，就建议下注，并按比例算出建议金额
+5. 把结果整理成报告，发到你 Telegram
+6. **每周一**，统计这周赚了还是亏了；**每天 18:00**，把数据库备份到 GitHub
+
+同时还在偷偷跑一个 **A/B 实验**：A 轮用老算法，B 轮用一个「敢给极端概率」的新算法，
+两轮每天同时跑同一批比赛，看谁的判断更准、更赚钱。

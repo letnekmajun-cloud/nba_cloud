@@ -5,6 +5,10 @@ set -o pipefail
 cd "$(dirname "$0")" || exit 1
 mkdir -p logs
 
+# cron 不激活虚拟环境：必须自己挑对的解释器，否则会用到系统 python、
+# 找不到 pdfplumber 等依赖。
+if [ -x .venv/bin/python ]; then PY=.venv/bin/python; else PY=python3; fi
+
 failed=0
 for step in "games" "players" \
             "results --results-days 3" \
@@ -12,7 +16,7 @@ for step in "games" "players" \
             "teamstats --results-days 6" \
             "summaries" "lineups" "injuries" "news"; do
     # shellcheck disable=SC2086
-    python collector.py $step || { echo "WARN: collector.py $step failed"; failed=1; }
+    "$PY" collector.py $step || { echo "WARN: collector.py $step failed"; failed=1; }
 done
-python collector.py status || true
+"$PY" collector.py status || true
 exit $failed
