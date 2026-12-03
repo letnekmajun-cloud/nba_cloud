@@ -575,33 +575,44 @@ class TestDailyDigest(unittest.TestCase):
 class TestNotify(unittest.TestCase):
     """VPS 没有桌面：通知要能走 webhook/Telegram，都没有就落日志且不报错。"""
 
+    _VARS = ("NOTIFY_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+
+    def setUp(self):
+        # 显式隔离：不依赖 mock.patch.dict 的还原语义，避免变量在用例间泄漏
+        self._saved = {k: os.environ.get(k) for k in self._VARS}
+        for k in self._VARS:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     def test_no_channel_logs_only(self):
         from nba_data import notify
-        with mock.patch.dict(os.environ, {}, clear=False):
-            for k in ("NOTIFY_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
-                os.environ.pop(k, None)
-            with mock.patch.object(notify, "LOG_PATH", tmpdb("n.log")):
-                sent = notify.send("t", "body")
+        with mock.patch.object(notify, "LOG_PATH", tmpdb("n.log")):
+            sent = notify.send("t", "body")
         self.assertEqual(sent, [])
 
     def test_webhook_channel_used(self):
         from nba_data import notify
-        with mock.patch.dict(os.environ, {"NOTIFY_WEBHOOK_URL": "https://example.test/h"}):
-            with mock.patch.object(notify, "_post") as post, \
-                 mock.patch.object(notify, "LOG_PATH", tmpdb("n2.log")):
-                sent = notify.send("标题", "正文")
+        os.environ["NOTIFY_WEBHOOK_URL"] = "https://example.test/h"
+        with mock.patch.object(notify, "_post") as post, \
+             mock.patch.object(notify, "LOG_PATH", tmpdb("n2.log")):
+            sent = notify.send("标题", "正文")
         self.assertEqual(sent, ["generic"])          # 非已知渠道走通用 text 报文
         self.assertEqual(post.call_count, 1)
         self.assertIn("正文", post.call_args[0][1].decode("utf-8"))
 
     def test_telegram_channel_used(self):
         from nba_data import notify
-        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
-        with mock.patch.dict(os.environ, env):
-            os.environ.pop("NOTIFY_WEBHOOK_URL", None)
-            with mock.patch.object(notify, "_post") as post, \
-                 mock.patch.object(notify, "LOG_PATH", tmpdb("n3.log")):
-                sent = notify.send("t", "b")
+        os.environ["TELEGRAM_BOT_TOKEN"] = "tok"
+        os.environ["TELEGRAM_CHAT_ID"] = "42"
+        with mock.patch.object(notify, "_post") as post, \
+             mock.patch.object(notify, "LOG_PATH", tmpdb("n3.log")):
+            sent = notify.send("t", "b")
         self.assertEqual(sent, ["telegram"])
         self.assertIn("sendMessage", post.call_args[0][0])
 
@@ -622,13 +633,10 @@ class TestNotify(unittest.TestCase):
         path = tmpdb("r.md")
         with open(path, "w", encoding="utf-8") as f:
             f.write("# x")
-        env = {"NOTIFY_WEBHOOK_URL": "https://example.test/h"}
-        with mock.patch.dict(os.environ, env):
-            for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
-                os.environ.pop(k, None)
-            with mock.patch.object(notify, "_post") as post, \
-                 mock.patch.object(notify, "LOG_PATH", tmpdb("n4.log")):
-                got = notify.send_document(path, "摘要")
+        os.environ["NOTIFY_WEBHOOK_URL"] = "https://example.test/h"
+        with mock.patch.object(notify, "_post") as post, \
+             mock.patch.object(notify, "LOG_PATH", tmpdb("n4.log")):
+            got = notify.send_document(path, "摘要")
         self.assertEqual(got, ["generic"])
         self.assertEqual(post.call_count, 1)
 
@@ -637,12 +645,11 @@ class TestNotify(unittest.TestCase):
         path = tmpdb("r2.md")
         with open(path, "w", encoding="utf-8") as f:
             f.write("# report body")
-        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
-        with mock.patch.dict(os.environ, env):
-            os.environ.pop("NOTIFY_WEBHOOK_URL", None)
-            with mock.patch.object(notify, "_post") as post, \
-                 mock.patch.object(notify, "LOG_PATH", tmpdb("n5.log")):
-                got = notify.send_document(path, "摘要")
+        os.environ["TELEGRAM_BOT_TOKEN"] = "tok"
+        os.environ["TELEGRAM_CHAT_ID"] = "42"
+        with mock.patch.object(notify, "_post") as post, \
+             mock.patch.object(notify, "LOG_PATH", tmpdb("n5.log")):
+            got = notify.send_document(path, "摘要")
         self.assertEqual(got, ["telegram:document"])
         url = post.call_args[0][0]
         self.assertIn("sendDocument", url)
@@ -650,13 +657,15 @@ class TestNotify(unittest.TestCase):
 
     def test_missing_file_degrades(self):
         from nba_data import notify
-        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
-        with mock.patch.dict(os.environ, env):
-            with mock.patch.object(notify, "_post") as post, \
-                 mock.patch.object(notify, "LOG_PATH", tmpdb("n6.log")):
-                got = notify.send_document(tmpdb("nope.md"), "摘要")
+        os.environ["TELEGRAM_BOT_TOKEN"] = "tok"
+        os.environ["TELEGRAM_CHAT_ID"] = "42"
+        with mock.patch.object(notify, "_post") as post, \
+             mock.patch.object(notify, "LOG_PATH", tmpdb("n6.log")):
+            got = notify.send_document(tmpdb("nope.md"), "摘要")
         self.assertEqual(got, ["telegram"])        # 退化成纯文本
         self.assertIn("sendMessage", post.call_args[0][0])
+
+    def test_webhook_payload_per_provider(self):
         """各渠道报文字段不同：企业微信/飞书/Server酱/ntfy 都要能对上。"""
         from nba_data import notify
         cases = {
