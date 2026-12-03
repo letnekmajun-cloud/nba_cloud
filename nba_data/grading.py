@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import statistics
 from datetime import datetime
 
 from nba_llm_pipeline import Game
@@ -25,6 +26,7 @@ from nba_data.store import Store
 from nba_data.util import UTC, parse_iso, utc_iso
 
 ANALYSIS_DB = os.getenv("NBA_ANALYSIS_DB", "analysis.sqlite")
+ANALYSIS_DB_B = os.getenv("NBA_ANALYSIS_DB_B", "analysis_b.sqlite")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS predictions(
@@ -275,12 +277,77 @@ def summary_ascii(store=None) -> str:
     return "\n".join(lines)
 
 
+def arm_stats(path: str) -> dict | None:
+    """某一轮（A/B）的判定指标：概率离散度 + 累计 ROI。
+
+    A/B 的判定口径就是这两个——不看 Brier：要检出回测里 0.006 量级的 Brier
+    差异需要上万场样本，一个赛季只有 ~1230 场，这个指标给不出答案。
+    离散度是确定性的（不受抽样噪声影响），ROI 虽然噪声大但需要 ≥100 注才有意义。
+    """
+    if not os.path.exists(path):
+        return None
+    con = analysis_db(path)
+    con.row_factory = sqlite3.Row
+    ps: list[float] = []
+    for r in con.execute("SELECT machine_json FROM predictions"):
+        try:
+            j = json.loads(r["machine_json"])
+        except (ValueError, TypeError):
+            continue
+        p = (j.get("baseline") or {}).get("home_win_prob")
+        if isinstance(p, (int, float)):
+            ps.append(float(p))
+    t = _totals(con, "value")
+    con.close()
+    sd = statistics.pstdev(ps) if len(ps) >= 2 else None
+    return dict(n_pred=len(ps), sd=sd,
+                strong=sum(1 for p in ps if abs(p - 0.5) >= 0.25),
+                lo=min(ps) if ps else None, hi=max(ps) if ps else None,
+                n=t["n"], w=t["w"], l=t["l"], units=t["units"],
+                risked=t["risked"], roi=t["roi"])
+
+
 def weekly_report_text() -> str:
     """深度切片周报（markdown）：策略对比 / 按周 / 按市场 / 按修正模式。
     样本 <30 注时顶部标注"仅供参考"，防止小样本过度解读。"""
     con = analysis_db()
     lines: list[str] = []
     lines.append(f"# 预测账本周报（生成 {utc_iso(datetime.now(UTC))[:10]}）")
+
+    # ---- A/B 两条线：这是"哪条线更好"的正式判定口径 ----
+    a_st = arm_stats(ANALYSIS_DB)
+    b_st = arm_stats(ANALYSIS_DB_B)
+
+    def _g(st, key, fmt, suffix=""):
+        if not st or st.get(key) is None:
+            return "—"
+        return fmt.format(st[key]) + suffix
+
+    lines.append("\n### A/B 两条线（判定口径：离散度 + 累计 ROI，**不看 Brier**）")
+    lines.append("")
+    lines.append("| 指标 | A 轮（老参数） | B 轮（实验） |")
+    lines.append("|---|---|---|")
+    lines.append(f"| 预测场次 | {_g(a_st, 'n_pred', '{:d}')} | {_g(b_st, 'n_pred', '{:d}')} |")
+    lines.append(f"| **概率离散度 sd** | {_g(a_st, 'sd', '{:.4f}')} | "
+                 f"{_g(b_st, 'sd', '{:.4f}')} |")
+    lines.append(f"| 概率范围 | "
+                 f"{('%.2f~%.2f' % (a_st['lo'], a_st['hi'])) if a_st and a_st['lo'] is not None else '—'} | "
+                 f"{('%.2f~%.2f' % (b_st['lo'], b_st['hi'])) if b_st and b_st['lo'] is not None else '—'} |")
+    lines.append(f"| 强观点场次（\\|p-0.5\\|≥0.25） | "
+                 f"{_g(a_st, 'strong', '{:d}')} | {_g(b_st, 'strong', '{:d}')} |")
+    lines.append(f"| 价值注 注数 | {_g(a_st, 'n', '{:d}')} | {_g(b_st, 'n', '{:d}')} |")
+    lines.append(f"| 战绩 | "
+                 f"{('%d胜%d负' % (a_st['w'], a_st['l'])) if a_st and a_st['n'] else '—'} | "
+                 f"{('%d胜%d负' % (b_st['w'], b_st['l'])) if b_st and b_st['n'] else '—'} |")
+    lines.append(f"| **累计 ROI** | {_g(a_st, 'roi', '{:+.1%}')} | "
+                 f"{_g(b_st, 'roi', '{:+.1%}')} |")
+    lines.append("")
+    bn = b_st["n"] if b_st else 0
+    if bn < 100:
+        lines.append(f"> B 轮累计 {bn} 注，**不足 100 注，ROI 还看不出东西**——"
+                     f"按当前节奏约需 3-4 周。离散度无需更多样本，现在是可信的。")
+    lines.append("> Brier 只作背景参考：要检出回测里 0.006 量级的差异需要上万场，"
+                 "一个赛季 ~1230 场，给不出答案。")
 
     def table(title: str, rows: list) -> None:
         lines.append(f"\n### {title}")

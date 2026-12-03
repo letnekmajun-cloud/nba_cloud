@@ -6,6 +6,8 @@ Set-Location C:\nba_forecast
 Add-Type -AssemblyName PresentationFramework
 
 # 生成深度切片周报（--weekly 内部先自动对账一次）
+# 先把 B 轮账本也结算干净——周报开头的 A/B 判定段落要读它的累计 ROI
+& cmd /c 'set NBA_ANALYSIS_DB=analysis_b.sqlite&& python -m nba_data.grading --summary-ascii' | Out-Null
 & cmd /c 'python -m nba_data.grading --weekly' | Out-String
 
 # 附录：回合效率模型每周复检（记录 t 值趋势，判据 t < -1.96 才接入）

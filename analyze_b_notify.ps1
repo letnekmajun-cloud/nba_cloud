@@ -26,6 +26,11 @@ $env:LLM_TIMEOUT = "150"
 # 导致 python 根本起不来（2026-12-01/02 两天就是这么静默失败的）。
 & python run_live.py --arm b @modelArgs
 $code = $LASTEXITCODE
+
+# 结算 B 轮自己的账本（本脚本里 $env:NBA_ANALYSIS_DB 已指向 analysis_b.sqlite）。
+# 不做的话 B 的 ROI 永远是 0，周报的 A/B 判定段落就没数据。
+& python -m nba_data.grading --summary-ascii | Out-Null
+
 $end  = Get-Date
 $mins = [int]($end - $start).TotalMinutes
 $secs = [int]($end - $start).TotalSeconds % 60

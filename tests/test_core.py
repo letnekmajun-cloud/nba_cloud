@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import tempfile
@@ -518,6 +519,32 @@ class TestPlayerBaseline(unittest.TestCase):
         loss = b.nominal_loss("AAA", "2026-11-20", tip)
         store.close()
         self.assertEqual(loss, 0.0)
+
+
+class TestArmStats(unittest.TestCase):
+    """A/B 判定口径：概率离散度 + 累计 ROI（不看 Brier）。"""
+
+    def test_dispersion_counts_strong_opinions(self):
+        path = tmpdb("arm.sqlite")
+        con = grading.analysis_db(path)
+        for gid, p in (("g1", 0.10), ("g2", 0.50), ("g3", 0.90)):
+            con.execute(
+                "INSERT INTO predictions(game_id, as_of, machine_json, saved_at) "
+                "VALUES(?,?,?,?)",
+                (gid, "t", json.dumps({"baseline": {"home_win_prob": p}}), "t"))
+        con.commit()
+        con.close()
+
+        st = grading.arm_stats(path)
+        self.assertEqual(st["n_pred"], 3)
+        self.assertAlmostEqual(st["sd"], 0.3266, places=3)   # pstdev(0.1,0.5,0.9)
+        self.assertEqual(st["strong"], 2)                    # |p-0.5|>=0.25 只有 0.1/0.9
+        self.assertEqual((st["lo"], st["hi"]), (0.10, 0.90))
+        self.assertEqual(st["n"], 0)                         # 无下注
+        self.assertEqual(st["roi"], 0.0)
+
+    def test_missing_db_returns_none(self):
+        self.assertIsNone(grading.arm_stats(tmpdb("nope.sqlite")))
 
 
 class TestCollectorAlerts(unittest.TestCase):
