@@ -24,16 +24,16 @@ if [ -f "$report" ] && [ -s logs/pace_check_section.md ]; then
     cat logs/pace_check_section.md >> "$report"
 fi
 
-# 4) 推送摘要
+# 4) 推送摘要（Telegram 直接发周报文件作附件）
 if [ -f "$report" ]; then
     head_line=$(grep -m1 '累计 ROI' "$report" || true)
     pace=$(grep -m1 '让分 t=' logs/pace_check_section.md 2>/dev/null || true)
-    msg="周报已生成：$report
-${head_line}
+    msg="${head_line}
 ${pace}"
+    python -m nba_data.notify --file "$report" "NBA 周报 ${today}" "$msg" || true
 else
     msg="周报生成失败（退出码 ${code}），见 logs/weekly_build.log"
+    python -m nba_data.notify "NBA 周报 ${today}" "$msg" || true
 fi
 echo "$msg"
-python -m nba_data.notify "NBA 周报 ${today}" "$msg" || true
 exit $code

@@ -605,7 +605,58 @@ class TestNotify(unittest.TestCase):
         self.assertEqual(sent, ["telegram"])
         self.assertIn("sendMessage", post.call_args[0][0])
 
-    def test_webhook_payload_per_provider(self):
+    def test_multipart_has_boundary_and_filename(self):
+        from nba_data import notify
+        body, ctype = notify._multipart({"chat_id": "42", "caption": "摘要"},
+                                        "document", "analysis.md",
+                                        b"# report", "text/markdown")
+        self.assertTrue(ctype.startswith("multipart/form-data; boundary="))
+        self.assertIn(b'name="chat_id"', body)
+        self.assertIn(b'filename="analysis.md"', body)
+        self.assertIn(b"# report", body)
+        self.assertIn("摘要".encode(), body)
+        self.assertTrue(body.endswith(b"--\r\n"))
+
+    def test_send_document_without_telegram_falls_back_to_text(self):
+        from nba_data import notify
+        path = tmpdb("r.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# x")
+        env = {"NOTIFY_WEBHOOK_URL": "https://example.test/h"}
+        with mock.patch.dict(os.environ, env):
+            for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+                os.environ.pop(k, None)
+            with mock.patch.object(notify, "_post") as post, \
+                 mock.patch.object(notify, "LOG_PATH", tmpdb("n4.log")):
+                got = notify.send_document(path, "摘要")
+        self.assertEqual(got, ["generic"])
+        self.assertEqual(post.call_count, 1)
+
+    def test_send_document_uploads_to_telegram(self):
+        from nba_data import notify
+        path = tmpdb("r2.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# report body")
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
+        with mock.patch.dict(os.environ, env):
+            os.environ.pop("NOTIFY_WEBHOOK_URL", None)
+            with mock.patch.object(notify, "_post") as post, \
+                 mock.patch.object(notify, "LOG_PATH", tmpdb("n5.log")):
+                got = notify.send_document(path, "摘要")
+        self.assertEqual(got, ["telegram:document"])
+        url = post.call_args[0][0]
+        self.assertIn("sendDocument", url)
+        self.assertIn(b"report body", post.call_args[0][1])
+
+    def test_missing_file_degrades(self):
+        from nba_data import notify
+        env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
+        with mock.patch.dict(os.environ, env):
+            with mock.patch.object(notify, "_post") as post, \
+                 mock.patch.object(notify, "LOG_PATH", tmpdb("n6.log")):
+                got = notify.send_document(tmpdb("nope.md"), "摘要")
+        self.assertEqual(got, ["telegram"])        # 退化成纯文本
+        self.assertIn("sendMessage", post.call_args[0][0])
         """各渠道报文字段不同：企业微信/飞书/Server酱/ntfy 都要能对上。"""
         from nba_data import notify
         cases = {

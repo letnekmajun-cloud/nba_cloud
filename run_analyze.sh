@@ -39,32 +39,40 @@ print(in_et(datetime.now(timezone.utc)).strftime("%Y-%m-%d"))
 PY
 )
 
-summary() {   # $1=标签 $2=退出码 $3=报告目录 $4=日志 $5=结果文件
-    local label=$1 code=$2 dir=$3 log=$4 res=$5
-    local report="$dir/analysis_${et_date}.md"
+summary() {   # $1=标签 $2=退出码 $3=报告路径 $4=日志 $5=结果文件
+    local label=$1 code=$2 report=$3 log=$4 res=$5
     if [ ! -f "$report" ]; then
         echo "$label 异常：报告未生成（退出码 ${code}），见 $log"
         return
     fi
-    local head="$label 覆盖 $(grep -c '^## ' "$report" || true) 场，下注建议 $(grep -c 'Kelly 仓位' "$report" || true) 条"
-    echo "$head"
-    # 每场的关键判断（完整报告 20-30 KB，推不进去，这里压缩）
+    echo "$label 覆盖 $(grep -c '^## ' "$report" || true) 场，下注建议 $(grep -c 'Kelly 仓位' "$report" || true) 条"
     if [ -f "$res" ]; then
         python scripts/daily_digest.py --results "$res" --label "$label" \
             --since "$et_date" --max-chars 700 2>/dev/null || true
     fi
 }
 
-# A/B 分成两条消息：企业微信 text 上限 2048 字节，合起来会超
-digest_a="$(summary "A 轮" "$code_a" reports logs/analyze_a.log results.jsonl)"
-digest_b="$(summary "B 轮" "$code_b" reports_b logs/analyze_b.log results_b.jsonl)"
+report_a="reports/analysis_${et_date}.md"
+report_b="reports_b/analysis_${et_date}.md"
+
+digest_a="$(summary "A 轮" "$code_a" "$report_a" logs/analyze_a.log results.jsonl)"
+digest_b="$(summary "B 轮" "$code_b" "$report_b" logs/analyze_b.log results_b.jsonl)"
 
 echo "$digest_a"
 echo
 echo "$digest_b"
 
-python -m nba_data.notify "NBA 日报 A轮 ${et_date}" "$digest_a" || true
-python -m nba_data.notify "NBA 日报 B轮 ${et_date}" "$digest_b" || true
+# Telegram：完整报告作为附件发（摘要作 caption）。其它渠道自动退化为纯文本。
+if [ -f "$report_a" ]; then
+    python -m nba_data.notify --file "$report_a" "NBA A轮 ${et_date}" "$digest_a" || true
+else
+    python -m nba_data.notify "NBA A轮 ${et_date}" "$digest_a" || true
+fi
+if [ -f "$report_b" ]; then
+    python -m nba_data.notify --file "$report_b" "NBA B轮 ${et_date}" "$digest_b" || true
+else
+    python -m nba_data.notify "NBA B轮 ${et_date}" "$digest_b" || true
+fi
 
 # 任一轮异常就返回非零，便于 cron 邮件/监控发现问题
 [ "$code_a" -eq 0 ] && [ "$code_b" -eq 0 ]

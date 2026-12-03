@@ -261,8 +261,10 @@ bash deploy/install.sh                              # 建 venv、装依赖、跑
 `logs/notify_out.log`，不推送也不报错。命令行手测：
 `python -m nba_data.notify "标题" "正文"`。
 
-**每日报告怎么发**：完整报告 20–30 KB（每场十几个小节），推不进任何 IM。
-`scripts/daily_digest.py` 把它压成每场一行的摘要，每条约 600 字符 / 1.1 KB：
+**每日报告怎么发**：Telegram 会把**完整报告作为附件**发（`.md` 文件，可直接打开），
+摘要作 caption。其它渠道（企业微信/飞书/Server酱等）附件会退化成纯文本摘要。
+
+摘要由 `scripts/daily_digest.py` 从机器档 + 采集库压成每场一行：
 
 ```
 A 轮 覆盖 11 场，下注建议 4 条
@@ -271,9 +273,25 @@ A 轮 覆盖 11 场，下注建议 4 条
 合计下注 4 条
 ```
 
-A、B 分两条消息发（企业微信 text 上限 2048 字节，合起来会超）。
-完整报告留在 VPS：`reports/analysis_<ET日期>.md`、`reports_b/analysis_<ET日期>.md`。
-想看全文就 `scp` 下来，或把 VPS 挂在 web 根目录下直接访问。
+Telegram 配置三步：
+
+```bash
+# 1. @BotFather 建 bot，拿 token，填进 .env
+TELEGRAM_BOT_TOKEN=123456:ABC...
+# 2. 先给 bot 发一句话，然后查 chat_id
+python -m nba_data.notify --whoami
+# 3. 把查到的 id 填进 .env
+TELEGRAM_CHAT_ID=123456789
+```
+
+手测一条带附件的推送：
+
+```bash
+python -m nba_data.notify --file reports/analysis_2026-12-03.md "测试" "摘要正文"
+```
+
+附件上限 50 MB（Bot API 限制），报告只有 20–30 KB。推送失败会自动退化成纯文本，
+不会因为附件发不出去而丢掉摘要。
 
 **灾备**：`deploy/crontab.txt` 里 `0 10 * * *` = 北京 18:00，跑
 `deploy/backup_to_git.sh` 把 `nba.sqlite` 以孤儿提交强制覆盖推到 `data` 分支
