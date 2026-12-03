@@ -247,9 +247,24 @@ bash deploy/install.sh                              # 建 venv、装依赖、跑
 `deploy/crontab.txt` 的时刻按 **UTC** 写：北京 07:02 = 前一日 23:02 UTC，
 周一 17:00 北京 = 周一 09:00 UTC。系统时区不是 UTC 时 `install.sh` 会拒绝安装。
 
-**通知**（VPS 无桌面，替代 MessageBox）：填 `NOTIFY_WEBHOOK_URL`（通用 JSON POST，
-适配 Slack/Discord/飞书/企业微信/Server酱）或 `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`。
-都不填时只写 `logs/notify_out.log`，不推送也不报错。
+**通知**（VPS 无桌面，替代 MessageBox）：填 `NOTIFY_WEBHOOK_URL`，按域名自动适配报文——
+
+| 渠道 | 填什么 | 报文 |
+|---|---|---|
+| 企业微信机器人 | `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…` | `msgtype/text.content` |
+| 飞书机器人 | `https://open.feishu.cn/open-apis/bot/v2/hook/…` | `msg_type/content.text` |
+| Server酱 | `https://sctapi.ftqq.com/<SENDKEY>.send` | 表单 `title/desp` |
+| ntfy.sh | `https://ntfy.sh/<主题名>` | 纯文本 + `Title` 头 |
+| Discord / Slack | 直接填 webhook URL | `content` / `text` |
+
+也可改用 `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`。都不填时只写
+`logs/notify_out.log`，不推送也不报错。命令行手测：
+`python -m nba_data.notify "标题" "正文"`。
+
+**灾备**：`deploy/crontab.txt` 里 `0 10 * * *` = 北京 18:00，跑
+`deploy/backup_to_git.sh` 把 `nba.sqlite` 以孤儿提交强制覆盖推到 `data` 分支
+（只留最新快照，仓库不膨胀）。推送失败会走通知渠道告警——备份悄悄坏掉比没有更难发现。
+需要 VPS 上有可推送的凭据（SSH key，或 HTTPS+PAT 并配置 credential helper）。
 
 `*.sh` 在 `.gitattributes` 里锁定 LF —— 否则 Linux 检出会因 CRLF 报
 `bad interpreter`。

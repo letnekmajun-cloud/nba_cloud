@@ -539,9 +539,9 @@ class TestNotify(unittest.TestCase):
             with mock.patch.object(notify, "_post") as post, \
                  mock.patch.object(notify, "LOG_PATH", tmpdb("n2.log")):
                 sent = notify.send("标题", "正文")
-        self.assertEqual(sent, ["webhook"])
+        self.assertEqual(sent, ["generic"])          # 非已知渠道走通用 text 报文
         self.assertEqual(post.call_count, 1)
-        self.assertIn("正文", str(post.call_args[0][1]))
+        self.assertIn("正文", post.call_args[0][1].decode("utf-8"))
 
     def test_telegram_channel_used(self):
         from nba_data import notify
@@ -553,6 +553,25 @@ class TestNotify(unittest.TestCase):
                 sent = notify.send("t", "b")
         self.assertEqual(sent, ["telegram"])
         self.assertIn("sendMessage", post.call_args[0][0])
+
+    def test_webhook_payload_per_provider(self):
+        """各渠道报文字段不同：企业微信/飞书/Server酱/ntfy 都要能对上。"""
+        from nba_data import notify
+        cases = {
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x": b"msgtype",
+            "https://open.feishu.cn/open-apis/bot/v2/hook/x": b"msg_type",
+            "https://sctapi.ftqq.com/KEY.send": b"desp=",
+            "https://ntfy.sh/mytopic": "正文".encode(),
+            "https://discord.com/api/webhooks/x": b"content",
+            "https://hooks.slack.com/services/x": b"text",
+        }
+        for url, expect in cases.items():
+            body, headers = notify._encode(url, "标题", "正文")
+            self.assertIn(expect, body, f"{url} -> {body[:60]!r}")
+            if "ntfy" in url:
+                self.assertEqual(headers.get("Title"), "NBA")   # 中文标题降级
+            else:
+                self.assertIn("Content-Type", headers)
 
 
 class TestPidAlive(unittest.TestCase):

@@ -20,5 +20,6 @@
 # 分析结束后由 run_analyze.sh 自动刷新；也可手动：
 # cd /opt/nba_forecast && python -m nba_data.dashboard
 
-# ---- 可选：每日一次推 nba.sqlite 到 data 分支做灾备 ----
-# 30 3 * * * cd /opt/nba_forecast && ./deploy/backup_to_git.sh >> logs/backup.log 2>&1
+# ---- 灾备：北京 18:00 = UTC 10:00，把 nba.sqlite 推到 data 分支 ----
+# 纯备份，不承担采集。推送失败会通过通知渠道告警。
+0 10 * * * cd /opt/nba_forecast && ./deploy/backup_to_git.sh >> logs/backup.log 2>&1
