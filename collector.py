@@ -4,6 +4,7 @@
   python collector.py games        # 刷新赛程（昨天/今天/明天的 ET 日期）
   python collector.py results --results-days 45   # 回填完赛比分（首次建仓）
   python collector.py summaries    # 拉未来 36h 内赛前比赛的盘口+裁判+伤病兜底
+  python collector.py check-espn-injuries  # 独立检查 ESPN 伤停（不请求 NBA 官方 PDF）
   python collector.py injuries     # 探测并解析官方伤病报告 PDF（今天+昨天）
   python collector.py news         # 拉未来 48h 有比赛球队的新闻
   python collector.py all          # 依序执行以上全部
@@ -119,11 +120,12 @@ def cmd_results(store: Store, days: int = 3) -> None:
         print(f"grading: failed {type(e).__name__} {e}")
 
 
-def cmd_summaries(store: Store, hours: int = 36) -> None:
+def cmd_summaries(store: Store, hours: int = 36) -> dict:
     now = _now()
     games = store.games_in_window(utc_iso(now), utc_iso(now + timedelta(hours=hours)),
                                   status="pre")
     print(f"summaries: {len(games)} pre-game(s) within {hours}h")
+    raw_total = valid_total = checked = failures = 0
     for g in games:
         try:
             s = espn.fetch_summary(g["game_id"])
@@ -131,6 +133,13 @@ def cmd_summaries(store: Store, hours: int = 36) -> None:
             _fail("summaries", f"  [{g['game_id']}] fetch fail: {type(e).__name__} {e}")
             continue
         try:
+            raw, valid, parsed = inspect_espn_injuries(s)
+            checked += 1
+            raw_total += raw
+            valid_total += valid
+            if valid < raw:
+                failures += 1
+                print(f"  [{g['game_id']}] ESPN injury parse mismatch: {valid}/{raw}")
             mk = espn.parse_market(s)
             if mk:
                 book = mk.pop("book")
@@ -138,14 +147,46 @@ def cmd_summaries(store: Store, hours: int = 36) -> None:
             store.add_game_details(
                 g["game_id"], utc_iso(now),
                 officials=json.dumps(espn.parse_officials(s), ensure_ascii=False),
-                injuries_json=json.dumps(espn.parse_injuries_fallback(s), ensure_ascii=False))
+                injuries_json=json.dumps(parsed, ensure_ascii=False))
         except Exception as e:      # 单场解析异常（接口改版/脏数据）不拖垮整轮
+            failures += 1
             _fail("summaries", f"  [{g['game_id']}] parse fail: {type(e).__name__} {e}")
             continue
         tag = "no odds" if not mk else \
             f"spread={mk['spread_line']} total={mk['total_line']} ml={mk['home_odds']}/{mk['away_odds']}"
         print(f"  [{g['game_id']}] {g['away']}@{g['home']} {tag}")
         time.sleep(0.6)
+    if checked or failures:
+        state = {"at": utc_iso(now), "games": checked, "raw": raw_total,
+                 "valid": valid_total, "failures": failures}
+        store.set_meta("espn_injury_health", json.dumps(state))
+        if failures or raw_total:
+            alerts.record(store, "espn_injuries", int(bool(failures)),
+                          f"ESPN 伤停解析异常：{valid_total}/{raw_total}，异常场次 {failures}")
+        print(f"ESPN injuries: games={checked} raw={raw_total} usable={valid_total} errors={failures}")
+    return {"games": checked, "raw": raw_total, "valid": valid_total, "failures": failures}
+
+
+def inspect_espn_injuries(summary: dict) -> tuple[int, int, list[dict]]:
+    """统计可核对的原始记录及报告可用记录，结构异常不能伪装成空列表。"""
+    blocks = summary.get("injuries")
+    if blocks is None:
+        blocks = []
+    if not isinstance(blocks, list):
+        raise ValueError("ESPN injuries is not a list")
+    raw = 0
+    for block in blocks:
+        if not isinstance(block, dict):
+            raise ValueError("ESPN injury team block is not an object")
+        entries = block.get("injuries", block.get("athletes"))
+        if not isinstance(entries, list):
+            raise ValueError("ESPN injury team list missing or invalid")
+        raw += len(entries)
+    parsed = espn.parse_injuries_fallback(summary)
+    from nba_data.teams import full_to_tricode
+    valid = sum(bool(row.get("player") and full_to_tricode(row.get("team", "")))
+                for row in parsed)
+    return raw, valid, parsed
 
 
 # 全站 403 判定阈值：连续这么多个「早该发布」的时点都 403 就开始怀疑封禁。
@@ -433,9 +474,11 @@ def cmd_status(store: Store) -> None:
     blocked_until = store.meta(BLOCK_META)
     if blocked_until:
         print(f"injury source:  ⚠️ nba.com 封禁观察期（至 {blocked_until}），"
-              f"当前伤停走 ESPN 兜底")
+              f"无官方报告时尝试 ESPN 兜底（可用性见下方）")
     else:
         print("injury source:  nba.com 官方 PDF")
+    health = store.meta("espn_injury_health")
+    print(f"ESPN injury health: {health if health else '尚无检查数据'}")
     act = alerts.active(store)
     if act:
         for src, streak, ts in act:
@@ -449,7 +492,7 @@ def main() -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["games", "results", "summaries", "injuries", "news",
                                     "boxscores", "teamstats", "lineups", "players",
-                                    "all", "status"])
+                                    "all", "status", "check-espn-injuries"])
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
     ap.add_argument("--results-days", type=int, default=3,
                     help="results 命令回填的天数（首次建仓用 --results-days 45）")
@@ -462,6 +505,13 @@ def main() -> None:
     try:
         if args.cmd == "status":
             cmd_status(store)
+            return
+        if args.cmd == "check-espn-injuries":
+            health = cmd_summaries(store)
+            if STATS["summaries"] or not health["games"] or health["failures"]:
+                raise SystemExit("ESPN 伤停检查失败或无可检查比赛")
+            if not health["raw"]:
+                print("ESPN 伤停为空：本次不能验证非空数据的解析")
             return
         steps = [
             ("games", lambda: cmd_games(store)),

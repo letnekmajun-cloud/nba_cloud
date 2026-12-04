@@ -1128,6 +1128,42 @@ class TestTeamStats(unittest.TestCase):
 
 
 class TestInjuryReportText(unittest.TestCase):
+    def test_espn_injury_health_detects_loss_and_invalid_structure(self):
+        from unittest import mock
+        import collector
+        summary = {"injuries": [{"team": {"displayName": "Boston Celtics"},
+                    "injuries": [{"athlete": {"displayName": "Test Player"},
+                                  "status": "Out"}]}]}
+        self.assertEqual(collector.inspect_espn_injuries(summary)[:2], (1, 1))
+        with mock.patch.object(collector.espn, "parse_injuries_fallback", return_value=[]):
+            self.assertEqual(collector.inspect_espn_injuries(summary)[:2], (1, 0))
+        self.assertEqual(collector.inspect_espn_injuries({})[:2], (0, 0))
+        with self.assertRaises(ValueError):
+            collector.inspect_espn_injuries({"injuries": [{"unknown": []}]})
+
+    def test_espn_health_alert_recovers_only_after_nonempty_sample(self):
+        from unittest import mock
+        import collector
+        store = Store(tmpdb("espn-health.sqlite"))
+        now = datetime.now(UTC)
+        store.upsert_game("gH", iso(now + timedelta(hours=2)), "BOS", "NYK", None, None, "pre", None)
+        summary = {"injuries": [{"team": {"displayName": "Boston Celtics"},
+                    "injuries": [{"athlete": {"displayName": "Test Player"}, "status": "Out"}]}]}
+        with mock.patch.object(collector.espn, "fetch_summary", return_value=summary), \
+             mock.patch.object(collector.espn, "parse_market", return_value=None), \
+             mock.patch.object(collector.time, "sleep"), \
+             mock.patch.object(collector.alerts, "_popup"):
+            with mock.patch.object(collector.espn, "parse_injuries_fallback", return_value=[]):
+                for _ in range(3):
+                    collector.cmd_summaries(store)
+            self.assertEqual(store.meta("streak:espn_injuries"), "3")
+            with mock.patch.object(collector.espn, "fetch_summary", return_value={}):
+                collector.cmd_summaries(store)
+            self.assertEqual(store.meta("streak:espn_injuries"), "3")
+            collector.cmd_summaries(store)
+            self.assertEqual(store.meta("streak:espn_injuries"), "0")
+        store.close()
+
     def test_espn_nested_injuries_reach_fallback_report(self):
         from nba_llm_pipeline import Game
         from nba_data.provider import StoreProvider

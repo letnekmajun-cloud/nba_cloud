@@ -21,7 +21,7 @@ from nba_data.util import UTC, utc_iso
 # 用来区分"真故障"和"一次网络抖动"）
 THRESH: dict[str, int] = {"games": 5, "results": 5, "summaries": 5,
                           "injuries": 8, "news": 5, "boxscores": 5,
-                          "teamstats": 5, "players": 5}
+                          "teamstats": 5, "players": 5, "espn_injuries": 3}
 
 # 子进程里执行的弹窗代码；消息作为 argv 传入，避免引号转义问题
 _POPUP_SNIPPET = (
