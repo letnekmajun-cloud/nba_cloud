@@ -801,6 +801,27 @@ class TestCollectorAlerts(unittest.TestCase):
             self.assertEqual(int(self.store.meta("streak:players")), 1)
 
     def test_popup_does_not_block(self):
+        """跨平台：_popup 必须立刻返回，绝不能等用户点击。"""
+        sent = []
+
+        def fake_send(title, text):
+            sent.append((title, text))
+            return ["stub"]
+
+        import time
+        with mock.patch.object(alerts, "sys") as fake_sys, \
+             mock.patch.object(alerts.subprocess, "Popen") as popen, \
+             mock.patch("nba_data.notify.send", fake_send):
+            fake_sys.platform = "linux"          # 统一走非阻塞分支
+            t0 = time.perf_counter()
+            alerts._popup("msg", "title")
+            elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(popen.call_count, 0)     # 非 Windows 不该起弹窗进程
+        self.assertEqual(len(sent), 1)            # 而是走通知渠道
+
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows 专属：弹窗用独立子进程")
+    def test_popup_windows_uses_detached_subprocess(self):
         with mock.patch.object(alerts.subprocess, "Popen") as popen:
             alerts._popup("msg", "title")
         self.assertEqual(popen.call_count, 1)
