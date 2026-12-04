@@ -555,7 +555,8 @@ class TestInjuryWafBlock(unittest.TestCase):
             raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
 
         collector.injpdf.fetch_pdf = boom
-        collector.cmd_injuries(self.store)
+        with mock.patch("nba_data.notify.send"):
+            collector.cmd_injuries(self.store)
 
         keys = [r["key"] for r in self.store.con.execute(
             "SELECT key FROM meta WHERE key LIKE 'injmiss:%'")]
@@ -579,6 +580,34 @@ class TestInjuryWafBlock(unittest.TestCase):
             "SELECT key FROM meta WHERE key LIKE 'injmiss:%'")]
         self.assertEqual(len(keys), 4)          # 站点可达 -> 如实记为「该时刻没发布」
         self.assertEqual(collector.STATS["injuries"], 0)
+
+    def test_block_enters_observation_window(self):
+        """确认封禁后进入观察期：之后 48 小时内不再探测 nba.com。"""
+        collector.injpdf.probe_reports = lambda et: self._probes(4)
+
+        def boom(url):
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+        collector.injpdf.fetch_pdf = boom
+        with mock.patch("nba_data.notify.send"):
+            collector.cmd_injuries(self.store)
+        until = self.store.meta(collector.BLOCK_META)
+        self.assertTrue(until, "封禁后应写入观察期截止时间")
+
+        # 观察期内再跑一轮：必须一次探测都不做
+        calls = []
+
+        def spy(et):
+            calls.append(1)
+            return self._probes(4)
+
+        collector.injpdf.probe_reports = spy
+        collector.cmd_injuries(self.store)
+        self.assertEqual(calls, [], "观察期内不应探测 nba.com")
+
+        # --force 可以强制重试
+        collector.cmd_injuries(self.store, force=True)
+        self.assertEqual(len(calls), 1)
 
     def test_single_403_with_success_still_cached(self):
         """站点可达时的个别 403 仍是「该时刻没发布」，照常缓存。"""

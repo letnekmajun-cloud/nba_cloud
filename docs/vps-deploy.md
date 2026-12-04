@@ -680,6 +680,36 @@ git reset --hard <更新前的提交>
 
 ---
 
+### 如果 IP 被封且换不了
+
+Akamai 按源 IP 封了 nba.com 时（`probe_sources.py` 第一项 403），系统会自动降级，
+**不需要人工干预**：
+
+1. 检测到连历史报告也 403 → 写入观察期（`meta.inj_blocked_until` = 现在 + 48 小时）
+2. 观察期内**完全不访问 nba.com**（继续打只会加重封禁，也避免告警刷屏）
+3. 期间伤停自动改用 ESPN（`provider.injury_report` 的兜底分支），
+   报告里每条带 `[via ESPN]`，A/B 看得到来源降级
+4. 48 小时后自动重试一次；仍失败就再进 48 小时观察期，并推送通知
+
+随时查看当前状态：
+
+```bash
+.venv/bin/python collector.py status
+# injury source:  ⚠️ nba.com 封禁观察期（至 ...），当前伤停走 ESPN 兜底
+```
+
+想提前确认是否解封（会真实请求一次 nba.com）：
+
+```bash
+.venv/bin/python scripts/probe_sources.py        # 只看，不改状态
+.venv/bin/python collector.py injuries --force   # 强制探测；若通了会自动清除观察期
+```
+
+**代价**：官方 PDF 是 T1（含 Questionable/Doubtful/Probable 细分与申报时点），
+ESPN 只有 Out/Day-To-Day。伤停判断的精度会下降，但不会中断。
+
+---
+
 ## 十五、最后检查清单
 
 部署完成后，对着这张表确认一遍：

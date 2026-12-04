@@ -153,8 +153,15 @@ def cmd_summaries(store: Store, hours: int = 36) -> None:
 # 决定性判据：去取一份必定已发布的历史报告，它要是也 403 才认定是封禁。
 BLOCK_403_STREAK = 3
 
+# 确认被封后进入「观察期」：这段时间完全不探测 nba.com。
+# 两个原因：① 继续打只会加重 Akamai 的判定、拖缓解封；
+#          ② 每轮都探测会让告警连击一直涨，变成噪音。
+BLOCK_RETRY_HOURS = 48
+
 # 一份肯定存在过的历史报告（前一天 17:00 版，官方每日申报截止点）
 REFERENCE_STAMP = "05_00PM"
+
+BLOCK_META = "inj_blocked_until"
 
 
 def _site_reachable(et: datetime) -> bool:
@@ -170,9 +177,24 @@ def _site_reachable(et: datetime) -> bool:
         return code not in (403, 404)
 
 
-def cmd_injuries(store: Store) -> None:
+def cmd_injuries(store: Store, force: bool = False) -> None:
     et = et_now()
     now_iso = utc_iso(_now())
+
+    # ---- 封禁观察期：跳过探测，伤停自动走 ESPN 兜底（provider.injury_report）----
+    until_raw = store.meta(BLOCK_META)
+    if until_raw and not force:
+        try:
+            until = parse_iso(until_raw)
+        except ValueError:
+            until = None
+        if until and until > _now():
+            left = until - _now()
+            print(f"injuries: nba.com 处于封禁观察期（至 {until_raw}，"
+                  f"剩 {left.total_seconds() / 3600:.1f} 小时），本轮不探测；"
+                  f"伤停使用 ESPN 兜底。强制重试：collector.py injuries --force")
+            return
+
     found = 0
     overdue_403 = 0                  # 本轮「早该发布却 403」的连续计数
     successes = 0                    # 本轮真正拿到 PDF 的次数（含占位报告）
@@ -226,13 +248,27 @@ def cmd_injuries(store: Store) -> None:
         print(f"  report {day} {stamp}: {n} new row(s) of {len(rows)}")
 
     if blocked:
-        # 不写负缓存：否则解封后这些时点会被永久跳过，伤停数据静默停留在旧版本
-        _fail("injuries",
-              "nba.com 全站 403（疑似 Akamai WAF 按源 IP 封禁）：本轮停止探测、"
-              "不写负缓存，解封后会自动补抓")
+        # 进入观察期：一段时间内不再探测，也绝不写负缓存（否则解封后这些时点
+        # 会被永久跳过，伤停数据静默停留在旧版本）。
+        until = utc_iso(_now() + timedelta(hours=BLOCK_RETRY_HOURS))
+        store.set_meta(BLOCK_META, until)
+        msg = (f"nba.com 拒绝本机访问（Akamai WAF，连历史报告也 403）。\n"
+               f"已停止探测，{BLOCK_RETRY_HOURS} 小时后自动重试（{until}）。\n"
+               f"期间伤停改用 ESPN 兜底，报告里会标注 [via ESPN]。")
+        _fail("injuries", "nba.com 全站 403（Akamai WAF 按源 IP 封禁）："
+                          f"进入 {BLOCK_RETRY_HOURS} 小时观察期，期间用 ESPN 兜底")
+        try:
+            from nba_data import notify
+            notify.send("NBA 伤停源被封锁，已切 ESPN 兜底", msg)
+        except Exception as e:      # 通知失败不影响采集
+            print(f"  (notify failed: {type(e).__name__} {e})")
     else:
         for key in miss_candidates:
             store.set_meta(key, "miss")
+        # 能拿到 PDF 说明已解封：清掉观察期标记
+        if store.meta(BLOCK_META):
+            store.set_meta(BLOCK_META, "")
+            print("injuries: nba.com 已恢复，观察期标记已清除")
     print(f"injuries: ingested {found} report(s)")
 
 
@@ -394,6 +430,12 @@ def cmd_status(store: Store) -> None:
     n_ok = count("SELECT COUNT(*) n FROM meta WHERE key LIKE 'injok:%'")
     n_miss = count("SELECT COUNT(*) n FROM meta WHERE key LIKE 'injmiss:%'")
     print(f"injury cache:   {n_ok} ingested / {n_miss} missing")
+    blocked_until = store.meta(BLOCK_META)
+    if blocked_until:
+        print(f"injury source:  ⚠️ nba.com 封禁观察期（至 {blocked_until}），"
+              f"当前伤停走 ESPN 兜底")
+    else:
+        print("injury source:  nba.com 官方 PDF")
     act = alerts.active(store)
     if act:
         for src, streak, ts in act:
@@ -411,6 +453,8 @@ def main() -> None:
     ap.add_argument("--db", default=os.getenv("NBA_DATA_DB", "nba.sqlite"))
     ap.add_argument("--results-days", type=int, default=3,
                     help="results 命令回填的天数（首次建仓用 --results-days 45）")
+    ap.add_argument("--force", action="store_true",
+                    help="injuries：忽略封禁观察期，强制探测一次（手动确认是否解封）")
     args = ap.parse_args()
 
     store = Store(args.db)
@@ -427,7 +471,7 @@ def main() -> None:
             ("teamstats", lambda: cmd_teamstats(store, days=max(args.results_days, 6))),
             ("summaries", lambda: cmd_summaries(store)),
             ("lineups", lambda: cmd_lineups(store)),
-            ("injuries", lambda: cmd_injuries(store)),
+            ("injuries", lambda: cmd_injuries(store, force=args.force)),
             ("news", lambda: cmd_news(store)),
         ]
         ran: list[str] = []
