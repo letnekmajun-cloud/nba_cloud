@@ -594,22 +594,64 @@ du -sh /opt/nba_forecast/*
 
 ## 十四、以后要改代码怎么办
 
-如果你在本地改了代码并推送到 GitHub：
+**不要直接 `git pull`。** 用这个：
 
 ```bash
 cd /opt/nba_forecast
-git pull
+bash deploy/update.sh
 ```
 
-**干什么**：把服务器上的代码更新成 GitHub 上的最新版。
+它会按顺序做六件事，每一步都会打印：
 
-**改完要重启吗？** 不用。下次定时任务自动用新代码。
+```
+使用解释器: .venv/bin/python
+== 1. 工作区检查 ==      有未提交改动就罢工，不会覆盖你的手改
+== 2. 备份数据库 =="      -> nba.sqlite.bak-20261204-101500 (56M)，只留最近 3 份
+== 3. 拉取代码 ==         git pull --ff-only，有分叉就停
+   本次变更：
+     3a49830 Fix point-in-time data and news associations
+== 4. 依赖 ==            requirements.txt 变了才重装；缺 openai 会补装
+== 5. 数据库结构变更 ==   用写模式打开一次库（关键，见下）
+== 6. 测试 ==            ❌ 不过就提示你回滚
+```
 
-**但要注意**：如果改了依赖（`requirements.txt`），要重新装：
+### 最容易踩的坑：改了表结构却"没生效"
+
+分析、面板、结算**全部用只读连接打开数据库**（`Store(..., readonly=True)`），
+而建表和迁移只在**写模式**打开时执行（`collector.py`）。
+
+所以只 `git pull` 不跑采集，新表/新列永远不会出现，然后分析在某个字段上报
+`no such column`。
+
+`update.sh` 第 5 步就是干这个的——用 `collector.py status` 触发一次写模式打开
+（幂等，几毫秒）。
+
+> 手动操作时等价于：`python collector.py status`。**只要跑过任何 `collector.py`
+> 命令就行**，因为它一启动就会建表。
+
+### 其它注意事项
+
+| 事项 | 说明 |
+|---|---|
+| **系统升级后 venv 可能失效** | `apt upgrade` 把 python3.12 换成 3.13 后，`.venv` 里的解释器就没了。`update.sh` 会检测并提示 `rm -rf .venv && bash deploy/install.sh` |
+| **crontab 不会自动更新** | `install.sh` 只在没装过时追加。如果仓库里改了定时时刻，要手动 `crontab -e` 改，或 `crontab -r` 后重装 |
+| **`.env` 不受影响** | 它在 `.gitignore` 里，`git pull` 不会覆盖，放心改 |
+| **不需要重启任何东西** | 采集和分析都是 cron 每次新起进程；面板是静态文件，重新生成即生效 |
+| **面板服务只在改端口时需要动** | 改了 `DASHBOARD_PORT` 要重写 systemd unit；只换 `index.html` 不用 |
+| **确认时区没被改** | `timedatectl` 输出应为 `UTC`。某些系统升级会动它 |
+| **别在采集/分析进行中更新** | 改到一半的文件可能被正在跑的进程读到。先 `crontab -l` 看时刻，避开整点 |
+| **`llm_calls.sqlite` 会一直长** | 定期看 `du -sh llm_calls.sqlite`，必要时删旧记录 |
+
+### 回滚
+
+`update.sh` 失败时会打印回滚命令，通常是：
 
 ```bash
+git reset --hard <更新前的提交>
 .venv/bin/pip install -r requirements.txt
 ```
+
+数据库要回滚的话，用它第 2 步生成的 `nba.sqlite.bak-*` 覆盖 `nba.sqlite`。
 
 ---
 
