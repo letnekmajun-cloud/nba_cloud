@@ -19,4 +19,5 @@ for step in "games" "players" \
     "$PY" collector.py $step || { echo "WARN: collector.py $step failed"; failed=1; }
 done
 "$PY" collector.py status || true
+"$PY" -m nba_data.dashboard || { echo "WARN: dashboard refresh failed"; failed=1; }
 exit $failed

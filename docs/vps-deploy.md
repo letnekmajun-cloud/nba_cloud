@@ -627,3 +627,35 @@ git pull
 
 同时还在偷偷跑一个 **A/B 实验**：A 轮用老算法，B 轮用一个「敢给极端概率」的新算法，
 两轮每天同时跑同一批比赛，看谁的判断更准、更赚钱。
+
+### 公网查看浅色面板（HTTPS + 登录）
+
+面板数据由服务器生成，Caddy 提供 HTTPS 和浏览器登录框。需要一个指向服务器公网 IP 的域名、可从公网访问的 80 和 443 端口，以及已安装并运行的 Caddy。80 端口用于证书申请和跳转；不要直接公开 8765 端口。下面命令在服务器上执行。
+
+1. 从 GitHub 更新到包含本功能的版本，进入项目目录，安装本机面板服务：
+
+```bash
+cd /opt/nba_forecast
+git pull
+sudo bash deploy/install_dashboard.sh
+```
+
+脚本启动只监听 `127.0.0.1:8765` 的服务。每次采集后页面自动更新；用户需刷新浏览器查看新内容。若用 `DASHBOARD_PORT` 更改端口，请同时修改下面的代理端口。
+
+2. 运行 `caddy hash-password`，按提示输入一个强密码并复制输出的哈希值。不要把明文密码或哈希提交到 GitHub。复制仓库中的 `deploy/Caddyfile.example` 站点块，合并到服务器 `/etc/caddy/Caddyfile`：将 `nba.example.com` 改为实际域名，`dashboard` 改为登录用户名，将 `REPLACE_WITH_CADDY_PASSWORD_HASH` 改为上一步的完整哈希。不要覆盖服务器上已有的其他站点配置；配置文件需仅允许管理员修改。
+
+```bash
+sudo chmod 600 /etc/caddy/Caddyfile
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+如果 Caddy 尚未运行，先根据服务器环境安装并启动 Caddy；如果验证失败，不要重载。Caddy 会为域名自动申请和续期 HTTPS 证书。登录用户名和密码在浏览器提示框中输入；增加用户或撤销用户需在服务器 Caddy 配置中修改并重新验证、重载。HTTP Basic 登录依赖 HTTPS，浏览器可能缓存凭据，请避免在公共设备保存密码。
+
+3. 访问 `https://你的域名/`，应先看到登录提示；输入正确凭据后才显示面板。可在自己的终端验证未登录请求返回 401：
+
+```bash
+curl -I https://你的域名/
+```
+
+服务状态和日志分别使用 `systemctl status nba-dashboard caddy`、`journalctl -u nba-dashboard -n 50` 和 `journalctl -u caddy -n 50` 查看。证书申请失败时检查 DNS 指向、80/443 防火墙与端口占用；不应绕过 HTTPS 暴露面板。

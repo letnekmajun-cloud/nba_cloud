@@ -140,31 +140,31 @@ def _strategy_lines(analysis_path: str | None) -> list[str]:
 
 
 _CSS = """
-*{box-sizing:border-box} body{margin:0;background:#0e1320;color:#dfe6f2;
+*{box-sizing:border-box} body{margin:0;background:#f5f7fa;color:#202b3b;
  font-family:'Segoe UI',system-ui,'Microsoft YaHei',sans-serif;font-size:14px}
-a{color:#7fb3ff;text-decoration:none} a:hover{text-decoration:underline}
-header{padding:14px 20px;background:#141b2e;border-bottom:1px solid #26314d}
-h1{font-size:18px;margin:0 0 6px} .muted{color:#8b96ad;font-size:12px}
-nav{position:sticky;top:0;padding:8px 16px;background:#141b2ee6;backdrop-filter:blur(4px);
- border-bottom:1px solid #26314d;z-index:9}
+a{color:#2457a6;text-decoration:none} a:hover{text-decoration:underline}
+header{padding:14px 20px;background:#ffffff;border-bottom:1px solid #dce2ea}
+h1{font-size:18px;margin:0 0 6px} .muted{color:#596779;font-size:12px}
+nav{position:sticky;top:0;padding:8px 16px;background:#fffffff2;backdrop-filter:blur(4px);
+ border-bottom:1px solid #dce2ea;z-index:9}
 nav a{display:inline-block;margin:2px 4px;padding:2px 8px;border-radius:10px;
- background:#1d2740;font-size:12px}
+ background:#edf2f8;font-size:12px}
 main{padding:14px 20px;max-width:1180px;margin:0 auto}
 section{margin-bottom:26px} h2{font-size:16px;border-left:3px solid #4f7dd9;
  padding-left:8px;margin:18px 0 10px}
 table{border-collapse:collapse;width:100%;margin:6px 0} th,td{padding:5px 8px;
- text-align:left;border-bottom:1px solid #212b45;font-size:13px}
-th{color:#8b96ad;font-weight:600;white-space:nowrap}
+ text-align:left;border-bottom:1px solid #e1e6ed;font-size:13px}
+th{color:#596779;font-weight:600;white-space:nowrap}
 .chip{display:inline-block;margin:2px 6px 2px 0;padding:3px 10px;border-radius:12px;
- background:#1d2740;font-size:12px}
-.card{background:#141b2e;border:1px solid #26314d;border-radius:10px;padding:12px 14px;
+ background:#edf2f8;font-size:12px}
+.card{background:#ffffff;border:1px solid #dce2ea;border-radius:10px;padding:12px 14px;
  margin-bottom:14px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 @media(max-width:900px){.grid{grid-template-columns:1fr}}
-.team h2{margin-top:0} .tag{color:#8b96ad;font-weight:400;font-size:12px}
-.st-out{color:#ff7a7a;font-weight:600}.st-doubtful{color:#ffb36b;font-weight:600}
-.st-questionable{color:#ffd76b}.st-probable{color:#9fe08a}.st-available{color:#6ba7ff}
-.win{color:#6fe08a}.loss{color:#ff7a7a} .num{font-variant-numeric:tabular-nums}
+.team h2{margin-top:0} .tag{color:#596779;font-weight:400;font-size:12px}
+.st-out{color:#b42318;font-weight:600}.st-doubtful{color:#a44908;font-weight:600}
+.st-questionable{color:#856000}.st-probable{color:#287238}.st-available{color:#2457a6}
+.win{color:#287238}.loss{color:#b42318} .num{font-variant-numeric:tabular-nums}
 """
 
 
@@ -368,7 +368,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 <title>NBA 数据面板</title><style>{_CSS}</style>
 <header><h1>NBA 预测系统 · 数据面板</h1>
 <div class="muted">生成于 {utc_iso_bj(now)}（北京时间）｜ 数据截至上次采集 ｜
-自动刷新：每 30 分钟采集后（电脑开机期间）；手动：双击 run_dashboard.bat</div></header>
+服务器采集后更新；重新加载页面可查看最新数据</div></header>
 <nav><a href="#overview">总览</a>{nav}</nav>
 <main>{overview}{''.join(sections)}
 <p class="muted">来源：nba.sqlite（ESPN 采集 + 云端 data 分支合并）与 analysis.sqlite（预测账本）。
@@ -376,8 +376,17 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "index.html")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(page)
+    import tempfile
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out_dir,
+                                         prefix=".dashboard-", suffix=".tmp", delete=False) as f:
+            tmp_path = f.name
+            f.write(page)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
     return path
 
 

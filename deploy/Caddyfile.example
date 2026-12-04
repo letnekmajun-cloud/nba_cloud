@@ -1,0 +1,8 @@
+# 将域名、用户名和密码哈希替换后，把此站点块合并到 /etc/caddy/Caddyfile。
+# 服务端口必须与 DASHBOARD_PORT 一致，原始服务仅监听本机。
+nba.example.com {
+    basic_auth {
+        dashboard REPLACE_WITH_CADDY_PASSWORD_HASH
+    }
+    reverse_proxy 127.0.0.1:8765
+}
