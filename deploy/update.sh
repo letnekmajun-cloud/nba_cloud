@@ -90,16 +90,18 @@ else
 fi
 
 echo "== 4. 依赖 =="
+# 一律用 "$PY" -m pip：不要硬编码 .venv/bin/pip —— 当 PY 回退到系统解释器
+# （venv 不存在或已失效）时，那条路径根本不存在，会误报安装失败。
 if git diff --name-only "$OLD" "$NEW" | grep -q '^requirements.txt$'; then
     echo "   requirements.txt 有变动，重装依赖…"
-    .venv/bin/pip install -r requirements.txt || { echo "❌ 依赖安装失败"; exit 1; }
+    "$PY" -m pip install -r requirements.txt || { echo "❌ 依赖安装失败"; exit 1; }
 else
     echo "   依赖文件未变，跳过。"
 fi
 # openai 不在 requirements 里（注释掉了），但真实 LLM 模式必须有
-if ! .venv/bin/python -c "import openai" 2>/dev/null; then
+if ! "$PY" -c "import openai" 2>/dev/null; then
     echo "   补装 openai…"
-    .venv/bin/pip install "openai>=1.0" || echo "⚠️ openai 安装失败，LLM 模式会报错"
+    "$PY" -m pip install "openai>=1.0" || echo "⚠️ openai 安装失败，LLM 模式会报错"
 fi
 
 echo "== 5. 数据库结构变更（关键） =="
@@ -113,7 +115,7 @@ fi
 echo "== 6. 测试 =="
 if "$PY" -m pytest tests/ -q; then
     echo "✅ 更新完成（$OLD -> $NEW）"
-    echo "   如需回滚： git reset --hard $OLD && .venv/bin/pip install -r requirements.txt"
+    echo "   如需回滚： git reset --hard $OLD && \"$PY\" -m pip install -r requirements.txt"
     echo "   数据库回滚： 用第 2 步的备份文件覆盖 nba.sqlite"
 else
     echo "❌ 测试未通过。建议回滚： git reset --hard $OLD"
