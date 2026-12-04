@@ -5,6 +5,8 @@
 logs/
 llm_calls.sqlite
 nba.sqlite
+nba.sqlite.bak-*
+*.sqlite.bak-*
 
 # temp
 __pycache__/
