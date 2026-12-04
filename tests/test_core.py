@@ -1128,6 +1128,19 @@ class TestTeamStats(unittest.TestCase):
 
 
 class TestInjuryReportText(unittest.TestCase):
+    def test_dashboard_uses_espn_snapshot_for_upcoming_team(self):
+        import json
+        store = Store(tmpdb("dashboard-espn.sqlite"))
+        now = datetime.now(UTC)
+        store.upsert_game("dash-g", iso(now + timedelta(hours=2)), "BOS", "NYK", None, None, "pre", None)
+        store.add_game_details("dash-g", iso(now - timedelta(minutes=1)), None,
+                               json.dumps([{"team": "Boston Celtics", "player": "Example Player",
+                                            "status": "Out", "reason": "Ankle"}]))
+        result = dashboard._espn_injuries(store.con, now)
+        self.assertEqual(result["BOS"][1][0]["player"], "Example Player")
+        self.assertEqual(result["NYK"][1], [])
+        store.close()
+
     def test_espn_injury_health_detects_loss_and_invalid_structure(self):
         from unittest import mock
         import collector

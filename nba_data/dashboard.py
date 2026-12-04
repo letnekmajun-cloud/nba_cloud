@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -88,6 +89,32 @@ def _latest_injuries(con) -> dict[str, list]:
         out.setdefault(r["team"], []).append(r)
     for lst in out.values():
         lst.sort(key=lambda x: STATUS_ORDER.get(x["status"] or "", 9))
+    return out
+
+
+def _espn_injuries(con, now: datetime) -> dict[str, tuple[str, list]]:
+    """每队取最近赛前比赛的最新可用 ESPN 快照。"""
+    out = {}
+    rows = con.execute("""SELECT g.home, g.away, d.fetched_at, d.injuries_json
+        FROM games g JOIN game_details d ON d.game_id=g.game_id
+        WHERE g.status='pre' AND g.tipoff_utc>=? AND d.fetched_at<=?
+        ORDER BY g.tipoff_utc ASC, d.fetched_at DESC""", (now.isoformat(), now.isoformat()))
+    for row in rows:
+        if row['injuries_json'] is None:
+            continue
+        try:
+            items = json.loads(row['injuries_json'])
+            if not isinstance(items, list) or any(not isinstance(x, dict) for x in items):
+                continue
+        except (ValueError, TypeError):
+            continue
+        for tri in (row['home'], row['away']):
+            if tri in out or tri not in TEAMS:
+                continue
+            full = TEAMS[tri]['full']
+            selected = [x for x in items if x.get('team') == full and x.get('player')]
+            selected.sort(key=lambda x: STATUS_ORDER.get(x.get('status') or '', 9))
+            out[tri] = (row['fetched_at'], selected)
     return out
 
 
@@ -204,6 +231,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
     rec = _records(con)
     played, upcoming = _team_games(con)
     inj_by_full = _latest_injuries(con)
+    espn_inj = _espn_injuries(con, now)
     full_to_tri = {r["full_name"]: t for t, r in teams.items()}
     news = _latest_news(con)
     rosters = _rosters(con)
@@ -236,7 +264,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
     chips = "".join(f'<span class="chip">{_esc(k)}：{_esc(v)}</span>' for k, v in [
         ("上次采集", _bj(meta_val("last_collect")) + " BJ"),
         ("盘口更新", _bj(mk_ts) + " BJ"),
-        ("伤停报告", _bj(inj_ts) + " BJ"),
+        ("官方伤停报告", _bj(inj_ts) + " BJ"),
         ("新闻条数", n_news),
         ("已入库赛果", n_results),
     ])
@@ -318,11 +346,18 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
             up_rows.append(f"<tr><td class='num'>{_bj(g['tipoff_utc'])}</td>"
                            f"<td>{venue} vs {_esc(_zh(opp))}</td>"
                            f"<td class='num'>{_game_line(quotes.get(g['game_id']), g['home'], tri)}</td></tr>")
-        inj = inj_by_full.get(full, [])
+        if tri in espn_inj:
+            injury_time, inj = espn_inj[tri]
+            injury_label = f"ESPN 采集 {_bj(injury_time)} BJ"
+            empty_text = "ESPN 此次快照没有伤停记录"
+        else:
+            inj = inj_by_full.get(full, [])
+            injury_label = f"官方报告 {_bj(inj_ts)} BJ" if inj_ts else "暂无伤停数据"
+            empty_text = "该报告没有此球队记录" if inj_ts else "暂无伤停数据"
         inj_rows = "".join(
             f"<tr><td>{_status_html(x['status'])}</td><td>{_esc(x['player'])}</td>"
             f"<td class='tag'>{_esc(x['reason'] or '')}</td></tr>"
-            for x in inj[:15]) or "<tr><td colspan=3 class='tag'>最新报告无伤停</td></tr>"
+            for x in inj[:15]) or f"<tr><td colspan=3 class='tag'>{_esc(empty_text)}</td></tr>"
         news_rows = []
         for n in news.get(tri, []):
             title = (n["title"] or "").strip() or "(无标题)"
@@ -353,7 +388,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 {''.join(played_rows) or '<tr><td colspan=4 class=tag>暂无</td></tr>'}</table></div>
 <div><h2>未来赛程（本队视角盘口）</h2><table><tr><th>开赛(北京)</th><th>对阵</th><th>盘口</th></tr>
 {''.join(up_rows) or '<tr><td colspan=3 class=tag>暂无</td></tr>'}</table></div>
-<div><h2>伤停名单（最新官方报告 {_bj(inj_ts)} BJ）</h2>
+<div><h2>伤停名单（{_esc(injury_label)}）</h2>
 <table><tr><th>状态</th><th>球员</th><th>原因</th></tr>{inj_rows}</table></div>
 <div><h2>最新新闻</h2><table>{''.join(news_rows) or '<tr><td class=tag>暂无</td></tr>'}</table></div>
 </div>
