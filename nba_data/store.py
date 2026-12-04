@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS news_items(
   link         TEXT,
   team         TEXT,              -- 按哪支队的查询抓到的（ESPN tricode）
   fetched_at   TEXT);
+CREATE TABLE IF NOT EXISTS news_teams(
+  link_hash TEXT NOT NULL, team TEXT NOT NULL, fetched_at TEXT,
+  PRIMARY KEY(link_hash, team));
 CREATE INDEX IF NOT EXISTS idx_news_team_time ON news_items(team, published_at);
 
 CREATE TABLE IF NOT EXISTS market_quotes(
@@ -159,6 +162,7 @@ class Store:
 
     def _migrate(self) -> None:
         """老库平滑升级（只加列，不动已有数据）。"""
+        self.con.execute("INSERT OR IGNORE INTO news_teams(link_hash, team, fetched_at) SELECT link_hash, team, fetched_at FROM news_items WHERE team IS NOT NULL")
         if "first_seen" not in self._cols("results"):
             self.con.execute("ALTER TABLE results ADD COLUMN first_seen TEXT")
         if "fga" not in self._cols("player_games"):
@@ -226,6 +230,8 @@ class Store:
                  it.get("title", ""), it.get("text", ""), it.get("link", ""),
                  it.get("team"), fetched_at))
             new += cur.rowcount
+            if it.get("team"):
+                self.con.execute("INSERT OR IGNORE INTO news_teams(link_hash, team, fetched_at) VALUES(?,?,?)", (h, it["team"], fetched_at))
         self.con.commit()
         return new
 
@@ -311,17 +317,8 @@ class Store:
     def upsert_result(self, game_id: str, score_home: float, score_away: float) -> None:
         now_dt = datetime.now(UTC)
         now = utc_iso(now_dt)
-        # first_seen 只在首次插入时写入，之后的刷新不改它（点时可见性依据）。
-        # 回填历史（开赛已超 12 小时才入库）时，当时其实早就公开了：
-        # 用「开赛 + 3 小时」近似完赛时刻，避免回测把这些比赛误判为"未来才知道"。
-        first_seen = now
-        g = self.con.execute("SELECT tipoff_utc FROM games WHERE game_id=?",
-                             (game_id,)).fetchone()
-        if g and g["tipoff_utc"]:
-            tip = datetime.fromisoformat(g["tipoff_utc"])
-            if now_dt - tip > timedelta(hours=12):
-                first_seen = utc_iso(tip + timedelta(hours=3))
-        now_first = first_seen
+        # 保留真实首次采集时间，避免向历史时点回填未来信息。
+        now_first = now
         self.con.execute(
             "INSERT INTO results(game_id, score_home, score_away, updated_at, first_seen) "
             "VALUES(?,?,?,?,?) "
@@ -335,7 +332,7 @@ class Store:
         点时规则：开赛早于 as_of，且比分在 as_of 之前已入库（first_seen<=as_of）。
         只看开赛时间不够——as_of 之前开赛、之后才打完的比赛，其最终比分当时不可见。
         first_seen 为空的老数据（升级前入库）退化为只按开赛时间判断。"""
-        seen_clause = "AND (r.first_seen IS NULL OR r.first_seen<=?)" \
+        seen_clause = "AND r.first_seen IS NOT NULL AND r.first_seen<=?" \
             if "first_seen" in self._cols("results") else ""
         args: list = [since_iso, as_of_iso]
         if seen_clause:
@@ -377,20 +374,20 @@ class Store:
         """该 ET 日期、这两支球队，取 as_of 前最后一次报告里的行。"""
         return self.con.execute(
             """SELECT * FROM injury_reports
-               WHERE game_date=? AND team IN (?,?) AND report_ts<=?
+               WHERE game_date=? AND team IN (?,?) AND report_ts<=? AND fetched_at<=?
                  AND report_ts=(SELECT MAX(ir2.report_ts) FROM injury_reports ir2
-                                WHERE ir2.game_date=? AND ir2.team IN (?,?) AND ir2.report_ts<=?)
+                                WHERE ir2.game_date=? AND ir2.team IN (?,?) AND ir2.report_ts<=? AND ir2.fetched_at<=?)
                ORDER BY team, player""",
-            (game_date, *team_fulls, as_of_iso, game_date, *team_fulls, as_of_iso)).fetchall()
+            (game_date, *team_fulls, as_of_iso, as_of_iso, game_date, *team_fulls, as_of_iso, as_of_iso)).fetchall()
 
     def news_for_teams(self, teams: tuple[str, str], as_of_iso: str, since_iso: str,
                        limit: int = 40) -> list[sqlite3.Row]:
         """点时：既要在 as_of 前发布，也要在 as_of 前已被我们抓到（fetched_at）。
         否则回测会读到当时还没入库的新闻。"""
         return self.con.execute(
-            "SELECT * FROM news_items WHERE team IN (?,?) AND published_at<=? AND published_at>=? "
-            "AND (fetched_at IS NULL OR fetched_at<=?) "
-            "ORDER BY published_at DESC LIMIT ?",
+            "SELECT DISTINCT n.* FROM news_items n JOIN news_teams nt ON n.link_hash=nt.link_hash "
+            "WHERE nt.team IN (?,?) AND n.published_at<=? AND n.published_at>=? "
+            "AND nt.fetched_at<=? ORDER BY n.published_at DESC LIMIT ?",
             (*teams, as_of_iso, since_iso, as_of_iso, limit)).fetchall()
 
     def last_game_before(self, tricode: str, before_iso: str) -> sqlite3.Row | None:

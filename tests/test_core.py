@@ -127,13 +127,13 @@ class TestStorePointInTime(unittest.TestCase):
                                          iso(self.now + timedelta(minutes=1)))
         self.assertEqual(len(rows), 1)
 
-    def test_backfilled_result_is_visible_historically(self):
+    def test_backfilled_result_is_not_visible_historically(self):
         # 3 天前的比赛今天才回填：当时其实早已公开，回测在 2 天前应能看到
         self._game("g2", self.now - timedelta(days=3))
         self.store.upsert_result("g2", 101, 99)
         rows = self.store.rating_results(iso(self.now - timedelta(days=10)),
                                          iso(self.now - timedelta(days=2)))
-        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(rows), 0)
 
     def test_first_seen_not_overwritten_on_refresh(self):
         self._game("g3", self.now - timedelta(hours=1))
@@ -323,7 +323,7 @@ class TestInjuryValue(unittest.TestCase):
                                {"game_date": "2026-11-10", "matchup": "NYK@BOS",
                                 "team": "New York Knicks", "player": "Role C",
                                 "status": "Out", "reason": "illness"}],
-                              util.utc_iso(t0))
+                              "2026-11-09T18:05:00+00:00")
         from nba_data.injury_value import value_diff
         vd = value_diff(store.con, "BOS", "NYK", "Boston Celtics", "New York Knicks",
                         "2026-11-10", "2026-11-09T19:00:00+00:00", season_start)
@@ -449,8 +449,8 @@ class TestPlayerBaseline(unittest.TestCase):
                 "VALUES(?,?,?,?,?,?)",
                 (gid, utc_iso(t), "AAA" if i % 2 == 0 else "BBB",
                  "BBB" if i % 2 == 0 else "AAA", "V", "final"))
-            store.con.execute("INSERT INTO results(game_id, score_home, score_away) "
-                              "VALUES(?,?,?)", (gid, 110, 105))
+            store.con.execute("INSERT INTO results(game_id, score_home, score_away, first_seen) "
+                              "VALUES(?,?,?,?)", (gid, 110, 105, utc_iso(t + timedelta(hours=3))))
             for team in ("AAA", "BBB"):
                 for k in range(5):
                     store.con.execute(
@@ -492,9 +492,9 @@ class TestPlayerBaseline(unittest.TestCase):
         g = pipe.Game(game_id="g0", home="AAA", away="BBB", tipoff=tip)
         store.con.execute(
             """INSERT INTO injury_reports(game_date, team, player, status, reason,
-                   report_ts) VALUES(?,?,?,?,?,?)""",
+                   report_ts, fetched_at) VALUES(?,?,?,?,?,?,?)""",
             ("2026-11-20", "Alpha Team", "AAAP0", "Out", "Ankle",
-             utc_iso(tip - timedelta(hours=3))))
+             utc_iso(tip - timedelta(hours=3)), utc_iso(tip - timedelta(hours=2))))
         store.con.commit()
         loss = b.nominal_loss("AAA", "2026-11-20", tip)
         base = b._team.predict(g, None, tip)
@@ -862,8 +862,8 @@ class TestProbTemp(unittest.TestCase):
             store.con.execute(
                 "INSERT INTO games(game_id, tipoff_utc, home, away, venue, status) "
                 "VALUES(?,?,?,?,?,?)", (gid, utc_iso(t), home, away, "V", "final"))
-            store.con.execute("INSERT INTO results(game_id, score_home, score_away) "
-                              "VALUES(?,?,?)", (gid, 118, 104))
+            store.con.execute("INSERT INTO results(game_id, score_home, score_away, first_seen) "
+                              "VALUES(?,?,?,?)", (gid, 118, 104, utc_iso(t + timedelta(hours=3))))
             store.con.commit()
         return store
 

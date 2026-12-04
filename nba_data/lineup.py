@@ -50,9 +50,9 @@ def projected_starters(con: sqlite3.Connection, team_tri: str, team_full: str,
     # 官方最新版伤停：Out/Doubtful 视为不会出场（Questionable 保留在候选中）
     rows = con.execute(
         """SELECT report_ts, player, status FROM injury_reports
-           WHERE game_date=? AND team=? AND report_ts<?
+           WHERE game_date=? AND team=? AND report_ts<? AND fetched_at<=?
            ORDER BY report_ts DESC LIMIT 100""",
-        (game_et_date, team_full, as_of_iso)).fetchall()
+        (game_et_date, team_full, as_of_iso, as_of_iso)).fetchall()
     unavailable = set()
     if rows:
         latest = max(r["report_ts"] for r in rows)

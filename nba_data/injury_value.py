@@ -33,8 +33,8 @@ def missing_points(con: sqlite3.Connection, team_tri: str, team_full: str,
     """该队该场的加权缺阵得分；无报告数据返回 None。"""
     rows = con.execute(
         """SELECT report_ts, player, status, reason FROM injury_reports
-           WHERE game_date=? AND team=? AND report_ts<?
-           ORDER BY report_ts DESC LIMIT 100""", (game_et_date, team_full, as_of_iso)).fetchall()
+           WHERE game_date=? AND team=? AND report_ts<? AND fetched_at<=?
+           ORDER BY report_ts DESC LIMIT 100""", (game_et_date, team_full, as_of_iso, as_of_iso)).fetchall()
     if not rows:
         return None
     latest = max(r["report_ts"] for r in rows)
@@ -71,9 +71,9 @@ def _unavailable_players(con: sqlite3.Connection, team_full: str, game_et_date: 
     """官方最新版名单中确定/大概率缺阵的球员（Out / Doubtful）。"""
     rows = con.execute(
         """SELECT report_ts, player, status, reason FROM injury_reports
-           WHERE game_date=? AND team=? AND report_ts<?
+           WHERE game_date=? AND team=? AND report_ts<? AND fetched_at<=?
            ORDER BY report_ts DESC LIMIT 100""",
-        (game_et_date, team_full, as_of_iso)).fetchall()
+        (game_et_date, team_full, as_of_iso, as_of_iso)).fetchall()
     if not rows:
         return set()
     latest = max(r["report_ts"] for r in rows)

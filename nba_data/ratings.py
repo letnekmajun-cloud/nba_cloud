@@ -51,7 +51,7 @@ class PowerRatingsBaseline:
 
     # ---------------- 拟合（按小时缓存；回测时按历史 as_of 重算，无泄漏） ----------------
     def _fit(self, as_of: datetime) -> dict:
-        key = as_of.strftime("%Y-%m-%d %H")
+        key = as_of.isoformat()
         hit = self._cache.get(key)
         if hit:
             return hit

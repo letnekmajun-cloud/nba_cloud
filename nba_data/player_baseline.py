@@ -92,14 +92,14 @@ class PlayerBaseline:
         return out
 
     def _availability(self, team_full: str, et_date: str, as_of: datetime) -> dict:
-        key = "av:" + et_date + ":" + team_full
+        key = "av:" + et_date + ":" + team_full + ":" + as_of.isoformat()
         if key in self._cache:
             return self._cache[key]
         rows = self.store.con.execute(
             """SELECT report_ts, player, status, reason FROM injury_reports
-               WHERE game_date=? AND team=? AND report_ts<?
+               WHERE game_date=? AND team=? AND report_ts<? AND fetched_at<=?
                ORDER BY report_ts DESC LIMIT 100""",
-            (et_date, team_full, utc_iso(as_of))).fetchall()
+            (et_date, team_full, utc_iso(as_of), utc_iso(as_of))).fetchall()
         out = {}
         if rows:
             latest = max(r["report_ts"] for r in rows)
