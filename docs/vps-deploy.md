@@ -634,10 +634,13 @@ bash deploy/update.sh
 | 事项 | 说明 |
 |---|---|
 | **系统升级后 venv 可能失效** | `apt upgrade` 把 python3.12 换成 3.13 后，`.venv` 里的解释器就没了。`update.sh` 会检测并提示 `rm -rf .venv && bash deploy/install.sh` |
-| **crontab 不会自动更新** | `install.sh` 只在没装过时追加。如果仓库里改了定时时刻，要手动 `crontab -e` 改，或 `crontab -r` 后重装 |
+| **crontab 不会自动更新** | `install.sh` 只在没装过时追加。如果仓库里改了定时时刻，要手动 `crontab -e` 合并新条目，保留原有任务 |
+
 | **`.env` 不受影响** | 它在 `.gitignore` 里，`git pull` 不会覆盖，放心改 |
 | **不需要重启任何东西** | 采集和分析都是 cron 每次新起进程；面板是静态文件，重新生成即生效 |
 | **面板服务只在改端口时需要动** | 改了 `DASHBOARD_PORT` 要重写 systemd unit；只换 `index.html` 不用 |
+
+面板预测报告刷新安排在北京时间 07:20 至 09:00，每五分钟一次（服务器 UTC 时区）。已有服务器须将 `deploy/crontab.txt` 中三条 `dashboard-refresh.log` 条目合并到现有 crontab，并替换旧版面板刷新条目以免重复；这只生成面板，不触发分析或发送。生成中的报告会逐步出现，浏览器需要重新加载才能看到最新页面。
 | **确认时区没被改** | `timedatectl` 输出应为 `UTC`。某些系统升级会动它 |
 | **别在采集/分析进行中更新** | 改到一半的文件可能被正在跑的进程读到。先 `crontab -l` 看时刻，避开整点 |
 | **`llm_calls.sqlite` 会一直长** | 定期看 `du -sh llm_calls.sqlite`，必要时删旧记录 |
