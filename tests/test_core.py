@@ -1404,6 +1404,29 @@ class TestCollector(unittest.TestCase):
 
 
 class TestDashboard(unittest.TestCase):
+    def test_team_reports_link_both_teams_and_escape_content(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as temp:
+            db = os.path.join(temp, 'nba.sqlite')
+            store = Store(db)
+            now = datetime.now(UTC)
+            store.upsert_game('12345', iso(now + timedelta(hours=3)), 'BOS', 'ATL',
+                              None, None, 'pre', None)
+            store.close()
+            a, b = Path(temp) / 'a', Path(temp) / 'b'
+            a.mkdir(); b.mkdir()
+            for directory, label in ((a, 'A'), (b, 'B')):
+                (directory / 'analysis_2026-12-04.md').write_text(
+                    f'## ATL @ BOS\n- 开赛（ET）：12-04 19:00｜场次 12345\n'
+                    f'### 最终观点\n{label} <script>alert(1)</script>\n---\n', encoding='utf-8')
+            output = dashboard.render(db, os.path.join(temp, 'out'), report_dirs=(str(a), str(b)))
+            text = Path(output).read_text(encoding='utf-8')
+            self.assertEqual(text.count('A 轮 · 报告日期 2026-12-04'), 2)
+            self.assertEqual(text.count('B 轮 · 报告日期 2026-12-04'), 2)
+            self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', text)
+            self.assertIn('暂无预测报告', text)
+
     def test_renders_overview_and_team_sections(self):
         db = tmpdb("nba.sqlite")
         store = Store(db)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -90,6 +91,39 @@ def _latest_injuries(con) -> dict[str, list]:
     for lst in out.values():
         lst.sort(key=lambda x: STATUS_ORDER.get(x["status"] or "", 9))
     return out
+
+
+def _team_predictions(con, report_dirs: tuple[str, str]) -> dict[str, dict]:
+    """按场次关联双方，每轮每队取最近报告，无法关联的内容不展示。"""
+    games = {r['game_id']: (r['home'], r['away']) for r in
+             con.execute('SELECT game_id, home, away FROM games')}
+    result: dict[str, dict] = {}
+    for arm, directory in zip(('A', 'B'), report_dirs):
+        try:
+            files = sorted((f for f in os.listdir(directory)
+                            if re.fullmatch(r'analysis_\d{4}-\d{2}-\d{2}\.md', f)),
+                           reverse=True)
+        except OSError:
+            continue
+        for filename in files:
+            try:
+                with open(os.path.join(directory, filename), encoding='utf-8-sig') as f:
+                    content = f.read()
+            except (OSError, UnicodeError):
+                continue
+            blocks = re.split(r'(?m)(?=^## )', content)
+            for block in reversed(blocks):
+                if not block.startswith('## '):
+                    continue
+                match = re.search(r'(?m)^- 开赛（ET）：[^\n]*｜场次\s+(\d+)\s*$', block)
+                if not match or match.group(1) not in games:
+                    continue
+                home, away = games[match.group(1)]
+                for tri in (home, away):
+                    rounds = result.setdefault(tri, {})
+                    if arm not in rounds:
+                        rounds[arm] = (filename[9:19], block.strip().removesuffix('---').strip())
+    return result
 
 
 def _espn_injuries(con, now: datetime) -> dict[str, tuple[str, list]]:
@@ -220,7 +254,8 @@ def _game_line(quote, home_tri: str, view_tri: str) -> str:
 
 
 def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
-           analysis_path: str | None = None) -> str:
+           analysis_path: str | None = None,
+           report_dirs: tuple[str, str] = ("reports", "reports_b")) -> str:
     store = Store(db, readonly=True)
     con = store.con
     con.row_factory = sqlite3.Row
@@ -232,6 +267,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
     played, upcoming = _team_games(con)
     inj_by_full = _latest_injuries(con)
     espn_inj = _espn_injuries(con, now)
+    predictions = _team_predictions(con, report_dirs)
     full_to_tri = {r["full_name"]: t for t, r in teams.items()}
     news = _latest_news(con)
     rosters = _rosters(con)
@@ -383,6 +419,8 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 <section id="t-{_esc(tri)}" class="team card">
 <h2>{_esc(_zh(tri))}（{_esc(tri)}）<span class="tag"> {_esc(full)} ｜ {r['w']}胜{r['l']}负 ｜ {ppm}</span></h2>
 <div>{rating}</div>
+<h2>最近相关预测</h2>
+{''.join(f'<details><summary>{arm} 轮 · 报告日期 {_esc(date)}（美东）</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{_esc(body)}</pre></details>' for arm, (date, body) in predictions.get(tri, {}).items()) or '<p class="tag">暂无预测报告</p>'}
 <div class="grid">
 <div><h2>近期赛果</h2><table><tr><th>开赛(北京)</th><th>对阵</th><th>比分</th><th></th></tr>
 {''.join(played_rows) or '<tr><td colspan=4 class=tag>暂无</td></tr>'}</table></div>
@@ -422,6 +460,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
+        store.close()
     return path
 
 
