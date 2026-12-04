@@ -1128,6 +1128,26 @@ class TestTeamStats(unittest.TestCase):
 
 
 class TestInjuryReportText(unittest.TestCase):
+    def test_espn_nested_injuries_reach_fallback_report(self):
+        from nba_llm_pipeline import Game
+        from nba_data.provider import StoreProvider
+        from nba_data import espn
+        import json
+        summary = {"injuries": [{"team": {"displayName": "Boston Celtics"},
+                    "injuries": [{"athlete": {"displayName": "Test Player"},
+                                  "status": "Out", "details": {"type": "Ankle"}}]}]}
+        parsed = espn.parse_injuries_fallback(summary)
+        self.assertEqual(parsed, [{"team": "Boston Celtics", "player": "Test Player",
+                                   "status": "Out", "reason": "Ankle"}])
+        self.assertEqual(espn.parse_injuries_fallback({}), [])
+        store = Store(tmpdb("espn-injury.sqlite"))
+        tip = datetime.now(UTC) + timedelta(hours=8)
+        store.add_game_details("gE", iso(tip - timedelta(hours=1)), None, json.dumps(parsed))
+        text = StoreProvider(store).injury_report(
+            Game(game_id="gE", home="BOS", away="NYK", tipoff=tip), tip)
+        store.close()
+        self.assertIn("BOS Test Player - Out (Ankle) [via ESPN]", text)
+
     def test_injury_report_includes_edition_header(self):
         from nba_llm_pipeline import Game
         from nba_data.provider import StoreProvider

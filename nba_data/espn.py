@@ -197,13 +197,14 @@ def parse_injuries_fallback(summary: dict) -> list[dict]:
     out = []
     for blk in summary.get("injuries") or []:
         team_name = (blk.get("team") or {}).get("displayName") or ""
-        for a in blk.get("athletes") or []:
+        for a in blk.get("injuries") or blk.get("athletes") or []:
             st = a.get("status")
             if isinstance(st, dict):
                 st = st.get("name") or st.get("displayName")
             details = a.get("details") or {}
             reason = details.get("detail") or details.get("type") or a.get("shortComment") or ""
-            out.append({"team": team_name, "player": a.get("displayName"),
+            athlete = a.get("athlete") or a
+            out.append({"team": team_name, "player": athlete.get("displayName"),
                         "status": st or "Unknown", "reason": str(reason)[:80]})
     return out
 
