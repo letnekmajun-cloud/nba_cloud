@@ -148,10 +148,38 @@ def cmd_summaries(store: Store, hours: int = 36) -> None:
         time.sleep(0.6)
 
 
+# 全站 403 判定阈值：连续这么多个「早该发布」的时点都 403 就开始怀疑封禁。
+# 注意 403 本身就是官方「该时刻未发布」的信号（见 injpdf 文档），所以必须再做一次
+# 决定性判据：去取一份必定已发布的历史报告，它要是也 403 才认定是封禁。
+BLOCK_403_STREAK = 3
+
+# 一份肯定存在过的历史报告（前一天 17:00 版，官方每日申报截止点）
+REFERENCE_STAMP = "05_00PM"
+
+
+def _site_reachable(et: datetime) -> bool:
+    """绕开本地缓存，取一份必定已发布的历史报告，确认站点对本机是否可达。
+    True/False 表示可达性；网络类错误按「可达」处理（另有失败计数管它）。"""
+    day = (et - timedelta(days=1)).date().isoformat()
+    url = injpdf.URL.format(date=day, time=REFERENCE_STAMP)
+    try:
+        injpdf.fetch_pdf(url)
+        return True
+    except Exception as e:
+        code = getattr(e, "code", None)
+        return code not in (403, 404)
+
+
 def cmd_injuries(store: Store) -> None:
     et = et_now()
     now_iso = utc_iso(_now())
     found = 0
+    overdue_403 = 0                  # 本轮「早该发布却 403」的连续计数
+    successes = 0                    # 本轮真正拿到 PDF 的次数（含占位报告）
+    miss_candidates: list[str] = []  # 判定为「非封禁」后才落负缓存
+    blocked = False
+    reachable: bool | None = None    # 只在怀疑封禁时探测一次
+
     for report_ts, url, day, stamp, et_dt in injpdf.probe_reports(et):
         cache_key = f"injmiss:{day}_{stamp}"
         ok_key = f"injok:{day}_{stamp}"
@@ -163,12 +191,21 @@ def cmd_injuries(store: Store) -> None:
         except Exception as e:
             code = getattr(e, "code", None)
             if code in (403, 404):
-                # 已过发布窗口 30 分钟仍未出现 => 该时刻确实没有报告，缓存住不再探测
                 if et_dt <= et - timedelta(minutes=30):
-                    store.set_meta(cache_key, "miss")
+                    overdue_403 += 1
+                    miss_candidates.append(cache_key)
+                    if overdue_403 >= BLOCK_403_STREAK and successes == 0:
+                        # 连续多个早该发布的时点都 403：可能只是今天确实还没发布，
+                        # 也可能本机 IP 被封。用一份必定存在的历史报告做裁决。
+                        if reachable is None:
+                            reachable = _site_reachable(et)
+                        if not reachable:
+                            blocked = True
+                            break
                 continue
             _fail("injuries", f"  {day} {stamp}: {type(e).__name__} {e}")
             continue
+        successes += 1
         try:
             rows = injpdf.parse_pdf(data)
         except Exception as e:
@@ -187,6 +224,15 @@ def cmd_injuries(store: Store) -> None:
         store.set_meta(ok_key, now_iso)
         found += 1
         print(f"  report {day} {stamp}: {n} new row(s) of {len(rows)}")
+
+    if blocked:
+        # 不写负缓存：否则解封后这些时点会被永久跳过，伤停数据静默停留在旧版本
+        _fail("injuries",
+              "nba.com 全站 403（疑似 Akamai WAF 按源 IP 封禁）：本轮停止探测、"
+              "不写负缓存，解封后会自动补抓")
+    else:
+        for key in miss_candidates:
+            store.set_meta(key, "miss")
     print(f"injuries: ingested {found} report(s)")
 
 

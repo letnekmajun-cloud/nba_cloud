@@ -522,6 +522,93 @@ class TestPlayerBaseline(unittest.TestCase):
         self.assertEqual(loss, 0.0)
 
 
+class TestInjuryWafBlock(unittest.TestCase):
+    """全站 403（IP 被封）不能被当成「该时刻没发布」写死负缓存。"""
+
+    def setUp(self):
+        self.store = Store(tmpdb("waf.sqlite"))
+        self._orig = (collector.injpdf.probe_reports,
+                      collector.injpdf.fetch_pdf,
+                      collector.injpdf.parse_pdf,
+                      collector.injpdf.is_pending_report)
+        collector.STATS["injuries"] = 0
+        collector.LAST_ERR.pop("injuries", None)
+
+    def tearDown(self):
+        (collector.injpdf.probe_reports, collector.injpdf.fetch_pdf,
+         collector.injpdf.parse_pdf, collector.injpdf.is_pending_report) = self._orig
+        collector.STATS["injuries"] = 0
+        collector.LAST_ERR.pop("injuries", None)
+        self.store.close()
+
+    def _probes(self, n):
+        from datetime import timedelta
+        now = datetime.now(timezone.utc)
+        return [(utc_iso(now - timedelta(hours=i + 1)),
+                 f"http://x/{i}.pdf", "2026-12-04", f"{i:02d}",
+                 now - timedelta(hours=i + 1)) for i in range(n)]
+
+    def test_all_403_does_not_poison_cache(self):
+        collector.injpdf.probe_reports = lambda et: self._probes(5)
+
+        def boom(url):
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+        collector.injpdf.fetch_pdf = boom
+        collector.cmd_injuries(self.store)
+
+        keys = [r["key"] for r in self.store.con.execute(
+            "SELECT key FROM meta WHERE key LIKE 'injmiss:%'")]
+        self.assertEqual(keys, [], "封禁期间不能写负缓存")
+        self.assertEqual(collector.STATS["injuries"], 1)   # 记一次失败，触发告警
+        self.assertIn("403", collector.LAST_ERR["injuries"])
+
+    def test_all_403_with_reachable_reference_is_not_a_block(self):
+        """今天确实还没发布（403），但历史报告能取到 -> 不是封禁，照常缓存。"""
+        collector.injpdf.probe_reports = lambda et: self._probes(4)
+
+        def fetch(url):
+            if "05_00PM" in url:            # 判定用的历史参考报告
+                return b"placeholder"
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+        collector.injpdf.fetch_pdf = fetch
+        collector.cmd_injuries(self.store)
+
+        keys = [r["key"] for r in self.store.con.execute(
+            "SELECT key FROM meta WHERE key LIKE 'injmiss:%'")]
+        self.assertEqual(len(keys), 4)          # 站点可达 -> 如实记为「该时刻没发布」
+        self.assertEqual(collector.STATS["injuries"], 0)
+
+    def test_single_403_with_success_still_cached(self):
+        """站点可达时的个别 403 仍是「该时刻没发布」，照常缓存。"""
+        from datetime import timedelta
+        now = datetime.now(timezone.utc)
+        probes = [
+            (utc_iso(now - timedelta(hours=1)), "http://x/ok.pdf", "2026-12-04",
+             "01_00AM", now - timedelta(hours=1)),
+            (utc_iso(now - timedelta(hours=2)), "http://x/miss.pdf", "2026-12-04",
+             "02_00AM", now - timedelta(hours=2)),
+        ]
+        collector.injpdf.probe_reports = lambda et: probes
+
+        def fetch(url):
+            if url.endswith("ok.pdf"):
+                return b"placeholder"
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+        collector.injpdf.fetch_pdf = fetch
+        collector.injpdf.parse_pdf = lambda data: []
+        collector.injpdf.is_pending_report = lambda data: True
+        collector.cmd_injuries(self.store)
+
+        keys = [r["key"] for r in self.store.con.execute(
+            "SELECT key FROM meta WHERE key LIKE 'injmiss:%'")]
+        self.assertEqual(len(keys), 1)          # 只有那个缺失的时点被缓存
+        self.assertIn("02_00AM", keys[0])
+        self.assertEqual(collector.STATS["injuries"], 0)
+
+
 class TestNewsSchemaFallback(unittest.TestCase):
     """分析侧只读、不建表：遇到没有 news_teams 的旧库必须回退，不能整轮崩。"""
 
