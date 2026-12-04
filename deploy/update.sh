@@ -79,12 +79,15 @@ if ! git pull --ff-only; then
 fi
 NEW=$(git rev-parse --short HEAD)
 if [ "$OLD" = "$NEW" ]; then
-    echo "   已是最新（$NEW），无事可做。"
-    exit 0
+    # 不在此 exit 0：手工 git pull 后 OLD==NEW，但表结构可能尚未应用
+    # （分析/面板/结算都是只读连接，不会建表）。迁移幂等、测试便宜，照跑。
+    echo "   已是最新（$NEW），无新提交。"
+    echo "   仍执行第 4~6 步：兜住手工 git pull 后漏掉的数据库迁移。"
+else
+    echo "   $OLD -> $NEW"
+    echo "   本次变更："
+    git log --oneline "$OLD..$NEW" | sed 's/^/     /'
 fi
-echo "   $OLD -> $NEW"
-echo "   本次变更："
-git log --oneline "$OLD..$NEW" | sed 's/^/     /'
 
 echo "== 4. 依赖 =="
 if git diff --name-only "$OLD" "$NEW" | grep -q '^requirements.txt$'; then

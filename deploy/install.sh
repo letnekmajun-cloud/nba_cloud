@@ -38,7 +38,9 @@ pip install "openai>=1.0" -q
 
 echo "== 4. 目录与权限 =="
 mkdir -p logs reports reports_b dashboard
-chmod +x run_collect.sh run_analyze.sh run_weekly.sh
+# 可执行位必须落在文件上，不能只存在 git 索引里：cron 用 ./run_xxx.sh 调用，
+# 没有 x 位会「静默失败」——报错进 cron 自己的 stderr，不落我们的日志。
+chmod +x run_collect.sh run_analyze.sh run_weekly.sh deploy/*.sh 2>/dev/null || true
 
 echo "== 5. 自检（不联网的部分）=="
 python -m pytest tests/ -q
