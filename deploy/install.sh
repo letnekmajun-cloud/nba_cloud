@@ -59,10 +59,10 @@ cat <<EOF
 
 == 完成 ==
 下一步建议：
-  1) 首次拉数据（约 2-3 分钟）：
-       cd $APP_DIR && ./run_collect.sh
-  2) 确认 .env 里 LLM_API_KEY / MODEL_A / MODEL_B / 通知渠道 都填好
-  3) 手动跑一次分析验证链路：
+  1) 首次建仓（回填 45 天历史，约 20-35 分钟，幂等可重跑）：
+       cd $APP_DIR && bash deploy/first_run.sh
+  2) 确认 .env 里 LLM_API_KEY / MODEL_A / MODEL_B / Telegram 都填好
+  3) 跑一次分析验证链路：
        ./run_analyze.sh
   4) 看日志：logs/collect.log, logs/analyze_a.log, logs/analyze_b.log
   5) 通知记录：logs/notify_out.log（未配置渠道时全部落这里）

@@ -336,41 +336,59 @@ bash deploy/install.sh
 
 ---
 
-## 八、把 Windows 上的历史数据搬过来
+## 八、首次建仓（不搬旧数据）
 
-新装的服务器是**空数据库**。如果你想让历史预测记录延续（而不是从零开始），
-把本地这几个文件传上去。
+我们**不把本地数据库搬到 VPS**。服务器从空库开始，所有表（包括新增的
+`news_teams`）都由代码在第一次写入时自动创建。
 
-### 在你 Windows 的 cmd 里执行
+但空库不能直接分析——程序要先用历史比赛算出「球队实力评级」，
+每队至少 6 场才够。所以第一次必须回填一段历史。
 
-**注意：这一步不要在 SSH 里敲，要新开一个 Windows 的 cmd 窗口。**
-
-```bash
-scp C:\nba_forecast\nba.sqlite root@123.45.67.89:/opt/nba_forecast/
-```
-
-**干什么**：`scp` 是「跨机器复制文件」。前半段是本地文件，后半段是目标机器的位置。
-
-同样地，把另外三个也传过去：
+### 一条命令搞定
 
 ```bash
-scp C:\nba_forecast\analysis.sqlite root@123.45.67.89:/opt/nba_forecast/
-scp C:\nba_forecast\analysis_b.sqlite root@123.45.67.89:/opt/nba_forecast/
-scp C:\nba_forecast\llm_calls.sqlite root@123.45.67.89:/opt/nba_forecast/
+bash deploy/first_run.sh
 ```
 
-每个文件都会问你密码，输入 root 密码即可。**传的时候要等一会儿**，55 MB 那个要几分钟。
+**它会依次做这些事**：
 
-> **不想搬历史数据？** 那就跳过这一步。服务器会从今天开始积累，
-> 只是 A/B 对比的样本要重新攒。
+| 步骤 | 干什么 | 耗时 |
+|---|---|---|
+| 0 | 打开数据库（建表，包括 `news_teams`） | 1 秒 |
+| 1 | 抓当前赛程 + 30 队球员名单 | 1 分钟 |
+| 2 | **回填 45 天完赛比分**（评级的原料） | 1–2 分钟 |
+| 3 | 回填 45 天球员单场数据（B 轮要用） | 8–15 分钟 |
+| 4 | 回填 45 天球队统计（回合效率研究用） | 8–15 分钟 |
+| 5 | 抓当天伤停和新闻 | 1 分钟 |
+| 6 | 自检：打印入库了多少场、覆盖多少队 | — |
 
-**传完之后**，回到 SSH 窗口（那个 `root@vps:/opt/nba_forecast#`）验证：
+**总共约 20–35 分钟**，大部分时间在第 3、4 步（每场比赛要单独请求一次）。
+
+**中途断了不要紧**：脚本是幂等的，已经抓过的会跳过，重跑会接着做。
+
+### 成功的样子
+
+最后会打印：
+
+```
+   已入库完赛 412 场 | 有球员数据的比赛 398 场 | 覆盖 30 队
+== 完成。接着跑一次分析验证： ./run_analyze.sh ==
+```
+
+### 如果比分偏少
+
+自检会提示 `⚠️ 比分偏少`。加大天数重跑：
 
 ```bash
-ls -lh *.sqlite
+bash deploy/first_run.sh 60
 ```
 
-应该看到四个文件及其大小。`nba.sqlite` 约 55 MB 就对上了。
+> **为什么不用旧库？**
+> 旧库里有 174 场是 `first_seen` 为空的早期回填数据，新代码会把这些排除掉
+> （避免回测读到"当时还不知道"的比分）。从零建仓反而干净：每一场都有真实
+> 的首次采集时间。
+>
+> 代价是：历史预测记录（A/B 对比样本）不延续，从上线这天重新开始积累。
 
 ---
 
@@ -378,14 +396,15 @@ ls -lh *.sqlite
 
 **别急着等定时任务**。先手动跑一次，确认整条链路通。
 
-### 第一步：采集数据
+### 第一步：跑一轮采集
 
 ```bash
 ./run_collect.sh
 ```
 
-**干什么**：跑一轮采集，从 ESPN 抓赛程、比分、伤停、新闻、球员名单。
-第一次会比较慢（要抓 30 支球队），2–3 分钟。
+**干什么**：抓最新赛程、比分、伤停、新闻、球员名单。
+
+> 如果你已经跑过第八章的 `first_run.sh`，这一步可选——它只是把数据更新到此刻。
 
 **成功的样子**：最后几行类似
 `players: upserted 531 change(s); players table now has 532`
@@ -604,8 +623,9 @@ git pull
 | 代码在 | `ls /opt/nba_forecast/run_live.py` | 文件存在 |
 | 配置在 | `ls -l /opt/nba_forecast/.env` | 权限 `-rw-------` |
 | 依赖装好 | `.venv/bin/python -c "import pdfplumber"` | 无报错 |
-| 测试通过 | `.venv/bin/python -m pytest tests/ -q` | `99 passed` |
-| 数据库在 | `ls -lh nba.sqlite` | 有文件（55 MB 左右） |
+| 测试通过 | `.venv/bin/python -m pytest tests/ -q` | `102 passed` |
+| 数据库在且已建仓 | ``.venv/bin/python -c "import sqlite3;c=sqlite3.connect('nba.sqlite');print(c.execute('SELECT COUNT(*) FROM results').fetchone()[0])"` | 输出 > 60（完赛场次） |
+| 表已建全 | `.venv/bin/python -c "import sqlite3;print([r[0] for r in sqlite3.connect('nba.sqlite').execute(\"SELECT name FROM sqlite_master WHERE type='table'\")])"` | 含 `news_teams` |
 | 通知通 | `.venv/bin/python -m nba_data.notify "测试" "ok"` | `sent to: telegram` |
 | 定时任务在 | `crontab -l` | 四行任务 |
 | 本地已停 | Windows cmd: `schtasks /query /tn nba_collect` | 状态 `Disabled` |

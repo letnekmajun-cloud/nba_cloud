@@ -383,11 +383,20 @@ class Store:
     def news_for_teams(self, teams: tuple[str, str], as_of_iso: str, since_iso: str,
                        limit: int = 40) -> list[sqlite3.Row]:
         """点时：既要在 as_of 前发布，也要在 as_of 前已被我们抓到（fetched_at）。
-        否则回测会读到当时还没入库的新闻。"""
+        否则回测会读到当时还没入库的新闻。
+
+        news_teams 是后加的表（一条新闻可归属多队）。分析侧是只读连接、不会建表，
+        所以遇到还没迁移过的旧库要回退到旧的单队字段，不能让整轮分析崩掉。"""
+        if self._cols("news_teams"):
+            return self.con.execute(
+                "SELECT DISTINCT n.* FROM news_items n JOIN news_teams nt ON n.link_hash=nt.link_hash "
+                "WHERE nt.team IN (?,?) AND n.published_at<=? AND n.published_at>=? "
+                "AND nt.fetched_at<=? ORDER BY n.published_at DESC LIMIT ?",
+                (*teams, as_of_iso, since_iso, as_of_iso, limit)).fetchall()
         return self.con.execute(
-            "SELECT DISTINCT n.* FROM news_items n JOIN news_teams nt ON n.link_hash=nt.link_hash "
-            "WHERE nt.team IN (?,?) AND n.published_at<=? AND n.published_at>=? "
-            "AND nt.fetched_at<=? ORDER BY n.published_at DESC LIMIT ?",
+            "SELECT * FROM news_items WHERE team IN (?,?) AND published_at<=? AND published_at>=? "
+            "AND (fetched_at IS NULL OR fetched_at<=?) "
+            "ORDER BY published_at DESC LIMIT ?",
             (*teams, as_of_iso, since_iso, as_of_iso, limit)).fetchall()
 
     def last_game_before(self, tricode: str, before_iso: str) -> sqlite3.Row | None:

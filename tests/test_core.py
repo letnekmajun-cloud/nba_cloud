@@ -522,6 +522,49 @@ class TestPlayerBaseline(unittest.TestCase):
         self.assertEqual(loss, 0.0)
 
 
+class TestNewsSchemaFallback(unittest.TestCase):
+    """分析侧只读、不建表：遇到没有 news_teams 的旧库必须回退，不能整轮崩。"""
+
+    def test_fallback_to_single_team_column(self):
+        db = tmpdb("nf.sqlite")
+        st = Store(db)
+        st.con.execute(
+            "INSERT INTO news_items(link_hash, published_at, source, tier, title, "
+            "text, link, team, fetched_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("h1", "2026-12-03T10:00:00+00:00", "ESPN", "T1", "标题", "正文",
+             "http://x", "AAA", "2026-12-03T10:00:00+00:00"))
+        st.con.execute("DROP TABLE news_teams")      # 模拟未迁移的旧库
+        st.con.commit()
+        st.close()
+
+        ro = Store(db, readonly=True)                # 分析侧：只读
+        rows = ro.news_for_teams(("AAA", "BBB"), "2026-12-04T00:00:00+00:00",
+                                 "2026-12-01T00:00:00+00:00")
+        ro.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "标题")
+
+    def test_uses_news_teams_when_present(self):
+        db = tmpdb("nf2.sqlite")
+        st = Store(db)
+        st.con.execute(
+            "INSERT INTO news_items(link_hash, published_at, source, tier, title, "
+            "text, link, team, fetched_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("h2", "2026-12-03T10:00:00+00:00", "ESPN", "T1", "标题2", "正文",
+             "http://y", "AAA", "2026-12-03T10:00:00+00:00"))
+        st.con.execute(
+            "INSERT OR IGNORE INTO news_teams(link_hash, team, fetched_at) "
+            "VALUES(?,?,?)", ("h2", "AAA", "2026-12-03T10:00:00+00:00"))
+        st.con.commit()
+        st.close()
+
+        ro = Store(db, readonly=True)
+        rows = ro.news_for_teams(("AAA", "BBB"), "2026-12-04T00:00:00+00:00",
+                                 "2026-12-01T00:00:00+00:00")
+        ro.close()
+        self.assertEqual(len(rows), 1)
+
+
 class TestDailyDigest(unittest.TestCase):
     """日报摘要：从机器档 + 采集库拼出可推送的短文本。"""
 
