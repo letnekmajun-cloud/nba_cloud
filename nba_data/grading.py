@@ -134,8 +134,6 @@ def grade_pending(store) -> int:
         except ValueError:
             continue
         bets = r.get("bets") or []
-        if not bets:
-            continue                            # 空建议无从记账
         try:
             row = store.game_by_id(p["game_id"])
             res = store.con.execute(
@@ -196,8 +194,8 @@ def grade_pending(store) -> int:
                 fav_odds = mk.get("home_odds" if fav_pick == "home" else "away_odds")
                 if fav_odds and not con.execute(
                         "SELECT 1 FROM bet_ledger WHERE game_id=? AND market='moneyline' "
-                        "AND pick=? AND strategy='flat_fav'",
-                        (p["game_id"], fav_pick)).fetchone():
+                        "AND strategy='flat_fav'",
+                        (p["game_id"],)).fetchone():
                     o = _outcome("moneyline", fav_pick, sh, sa, 0.0, 0.0)
                     cur = con.execute(
                         "INSERT OR IGNORE INTO bet_ledger(game_id, as_of, market, pick, "
@@ -214,9 +212,9 @@ def grade_pending(store) -> int:
         try:
             proj = r.get("projected_starters") or {}
             for side in ("home", "away"):
-                p = proj.get(side) or {}
-                projected = [x["player"] for x in (p.get("starters") or [])]
-                team = p.get("team")
+                side_proj = proj.get(side) or {}
+                projected = [x["player"] for x in (side_proj.get("starters") or [])]
+                team = side_proj.get("team")
                 if not projected or not team:
                     continue
                 actual = [x[0] for x in store.con.execute(

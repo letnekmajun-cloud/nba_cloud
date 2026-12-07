@@ -75,8 +75,8 @@ def cmd_games(store: Store, lookback: int = 1, lookahead: int = 2) -> None:
     for tc, tid in espn_ids.items():
         try:
             store.set_team_espn_id(tc, tid)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[warn] set_team_espn_id({tc}, {tid}) failed: {type(e).__name__}: {e}")
     print(f"games: upserted {n} game(s) across {len(days)} ET date(s)")
 
 

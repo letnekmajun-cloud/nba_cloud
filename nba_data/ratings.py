@@ -49,9 +49,9 @@ class PowerRatingsBaseline:
         self.prob_temp = prob_temp
         self._cache: dict[str, dict] = {}
 
-    # ---------------- 拟合（按小时缓存；回测时按历史 as_of 重算，无泄漏） ----------------
+    # ---------------- 拟合（按秒级点时缓存；回测时按历史 as_of 重算，无泄漏） ----------------
     def _fit(self, as_of: datetime) -> dict:
-        key = as_of.isoformat()
+        key = utc_iso(as_of)
         hit = self._cache.get(key)
         if hit:
             return hit
@@ -107,6 +107,8 @@ class PowerRatingsBaseline:
                "sd_m": round(sd_m, 2), "sd_t": round(sd_t, 2),
                "n_rows": len(rows), "n_teams": n_all,
                "lg_att": lg_att, "lg_def": lg_def}
+        if len(self._cache) >= 256:
+            self._cache.clear()
         self._cache[key] = out
         return out
 

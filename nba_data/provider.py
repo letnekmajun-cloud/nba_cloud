@@ -157,6 +157,7 @@ class StoreProvider:
                 self.store.con, game.home, game.away,
                 TEAMS[game.home]["full"], TEAMS[game.away]["full"],
                 et_date, cutoff_iso, season_start)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[warn] context derived features failed for {game.game_id}: "
+                  f"{type(e).__name__}: {e}")
         return ctx

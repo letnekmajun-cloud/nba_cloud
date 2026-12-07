@@ -191,7 +191,6 @@ def pick_baseline(store: Store, which: str, now: datetime, model_weight: float |
         print("          run `python collector.py results --results-days 45` to backfill scores")
         return MarketBaseline(store), "MarketBaseline"
     if model_weight is not None:
-        pipe.W.update({"p": model_weight, "spread": model_weight, "total": model_weight})
         print(f"fusion weight: model {model_weight} / market {round(1 - model_weight, 2)} "
               f"(placeholder -- fit by backtest)")
     return b, label
@@ -224,23 +223,44 @@ def main() -> None:
     # ---- 单实例互斥：定时任务与手动实例并发会竞态写同一批报告/结果文件 ----
     # A/B 两组各用独立锁文件：A 与 B 同一时点(06:32)同时跑（读同一只读库，
     # 看到完全相同的快照），输出文件互不重叠，但同一组内仍严格单实例。
-    arm = getattr(args_acc(), "arm", "a")
+    args = args_acc()
+    arm = getattr(args, "arm", "a")
     lock_name = "run_live_b.lock" if arm == "b" else "run_live.lock"
     lock_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), lock_name)
-    if os.path.isfile(lock_path):
+    fd = None
+    for _ in range(2):
         try:
-            pid = int(open(lock_path).read().strip())
-        except (ValueError, OSError):
-            pid = 0
-        if _pid_alive(pid):
-            print(f"another run_live instance is running (pid {pid}). exit.")
-            return
-    with open(lock_path, "w") as f:
-        f.write(str(os.getpid()))
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                with open(lock_path, "r", encoding="utf-8") as f:
+                    pid = int(f.read().strip())
+            except (ValueError, OSError):
+                pid = 0
+            if _pid_alive(pid):
+                print(f"another run_live instance is running (pid {pid}). exit.")
+                return
+            try:
+                os.remove(lock_path)
+            except OSError:
+                pass
+    if fd is None:
+        print("another run_live instance is running (lock contention). exit.")
+        return
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+        raise
 
     rc = 0
     try:
-        rc = _run(args_acc())
+        rc = _run(args)
     finally:
         try:
             os.remove(lock_path)
@@ -325,24 +345,32 @@ def _run(args: argparse.Namespace) -> int:
         print(f"ANALYSIS EMPTY: {e}\n  -> no predictions produced, no fake data used. "
               f"note written to {path}")
         return 2
-    # 模型覆盖（按 A/B 分组用不同模型）；放在 pick_llm 之后，
-    # 以免 --fake-llm 把模型名改成 fake-model 后又被这里覆盖。
-    if getattr(args, "model_a", None):
-        pipe.MODEL_A = args.model_a
-    if getattr(args, "model_b", None):
-        pipe.MODEL_B = args.model_b
-    print(f"models: A={pipe.MODEL_A} / B={pipe.MODEL_B}")
+    # 模型覆盖（按 A/B 分组用不同模型）；局部传入 run_snapshot，避免污染模块全局变量。
+    model_a = getattr(args, "model_a", None) or pipe.MODEL_A
+    model_b = getattr(args, "model_b", None) or pipe.MODEL_B
+    print(f"models: A={model_a} / B={model_b}")
     store = Store(args.db, readonly=True)   # 分析侧物理只读：写库请走 collector.py
+    try:
+        return _run_with_store(args, llm, store, now, model_a, model_b)
+    finally:
+        store.close()
+
+
+def _run_with_store(args: argparse.Namespace, llm, store: Store, now: datetime,
+                    model_a: str, model_b: str) -> int:
     provider = FallbackMarketProvider(StoreProvider(store), fake=args.fake_market)
-    # A/B 实验分组：B 轮默认球员级基线，且报告/结果/预测库全部分文件隔离
+    # A/B 实验分组：B 轮默认效率基线，且报告/结果/预测库全部分文件隔离
     arm = getattr(args, "arm", "a")
     if args.baseline is None:
         args.baseline = "efficiency" if arm == "b" else "ratings"
     if arm == "b" and args.out == "results.jsonl":
         args.out = "results_b.jsonl"
     baseline, baseline_label = pick_baseline(store, args.baseline, now, args.model_weight)
+    weights = ({"p": args.model_weight, "spread": args.model_weight, "total": args.model_weight}
+               if args.model_weight is not None and baseline_label != "MarketBaseline"
+               else None)
     meta_base = {"baseline": baseline_label, "model_weight": args.model_weight,
-                 "model_a": pipe.MODEL_A, "model_b": pipe.MODEL_B}
+                 "model_a": model_a, "model_b": model_b}
 
     window_end = analysis_window_end(now)
     if args.hours is not None:          # --hours 只能收窄，不能越过规则上限
@@ -395,15 +423,16 @@ def _run(args: argparse.Namespace) -> int:
               f"injury_lines={len(inj_lines.splitlines())} | news={n_news}")
 
         try:
-            result = pipe.run_snapshot(llm, provider, baseline, game, now)
+            result = pipe.run_snapshot(llm, provider, baseline, game, now,
+                                       model_a=model_a, model_b=model_b, weights=weights)
             result["model_weight"] = args.model_weight   # 存档点时权重，便于分时代归因
             # 本场是否触发限速兜底（报告里要显式标出，否则会误以为用的是主模型）
             if getattr(llm, "rate_limit_fallback_used", False):
-                meta["model_b"] = (f"{pipe.MODEL_B} → {llm.fallback_model}"
+                meta["model_b"] = (f"{model_b} → {llm.fallback_model}"
                                    f"（本场限速兜底）")
                 result["llm_fallback"] = True
                 print(f"  ⚠️ 本场限速兜底：判断模型临时改用 {llm.fallback_model}"
-                      f"（下一场切回 {pipe.MODEL_B}）")
+                      f"（下一场切回 {model_b}）")
             try:
                 from nba_data.injury_value import adjusted_value_diff
                 result["injury_value_diff"], _ = adjusted_value_diff(
@@ -411,12 +440,16 @@ def _run(args: argparse.Namespace) -> int:
                     TEAMS[game.home]["full"], TEAMS[game.away]["full"],
                     in_et(game.tipoff).strftime("%Y-%m-%d"),
                     utc_iso(now), season_start_iso(now))
-            except Exception:
+            except Exception as e:
+                print(f"  [warn] injury_value_diff failed for {game.game_id}: "
+                      f"{type(e).__name__}: {e}")
                 result["injury_value_diff"] = None       # 记录失败不影响分析
             try:
                 result["projected_starters"] = provider.context(game, now).get(
                     "projected_starters")
-            except Exception:
+            except Exception as e:
+                print(f"  [warn] projected_starters failed for {game.game_id}: "
+                      f"{type(e).__name__}: {e}")
                 result["projected_starters"] = None
         except MarketDataMissing:
             print("  -> skipped: no market data (use --fake-market to test plumbing)\n")
@@ -456,9 +489,11 @@ def _run(args: argparse.Namespace) -> int:
         if not args.no_save:
             with open(args.out, "a", encoding="utf-8") as f:
                 f.write(json.dumps(result, ensure_ascii=False) + "\n")
-            # 机器档同时入 analysis 库（自动对账的预测源）
-            from nba_data.grading import record_prediction
-            record_prediction(game.game_id, utc_iso(now), json.dumps(result, ensure_ascii=False))
+            # 机器档同时入 analysis 库（自动对账的预测源；A/B 隔离分库）
+            from nba_data.grading import ANALYSIS_DB, ANALYSIS_DB_B, record_prediction
+            pred_db = ANALYSIS_DB_B if arm == "b" else ANALYSIS_DB
+            record_prediction(game.game_id, utc_iso(now),
+                              json.dumps(result, ensure_ascii=False), path=pred_db)
         # 人类可读报告：打印 + 追加到 reports/分析_<ET日期>.md
         try:
             report = render_game_report(result, mk, game, meta)

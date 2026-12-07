@@ -188,6 +188,49 @@ class TestRunReportsEmpty(unittest.TestCase):
         self.assertFalse(os.path.exists("reports"))
         self.assertEqual(self._pred_count(), 0)
 
+    def test_arm_b_writes_to_analysis_db_b_only(self):
+        self._pre_game_with_quote()
+        db_a = os.path.join(self.tmp, "ana_a.sqlite")
+        db_b = os.path.join(self.tmp, "ana_b.sqlite")
+        self.args.arm = "b"
+        with mock.patch.object(grading, "ANALYSIS_DB", db_a), \
+                mock.patch.object(grading, "ANALYSIS_DB_B", db_b), \
+                mock.patch.object(run_live, "pick_llm", return_value=pipe.FakeLLM()):
+            self.assertEqual(self._run(), 0)
+        self.assertFalse(os.path.exists(db_a))
+        con_b = grading.analysis_db(db_b)
+        n_b = con_b.execute("SELECT COUNT(*) FROM predictions WHERE game_id=?",
+                            (self.gid,)).fetchone()[0]
+        con_b.close()
+        self.assertEqual(n_b, 1)
+        self.assertTrue(os.path.exists("results_b.jsonl"))
+        self.assertTrue(os.path.isdir("reports_b"))
+
+    def test_model_and_weight_overrides_do_not_mutate_pipe_globals(self):
+        self._pre_game_with_quote()
+        self.args.no_save = True
+        self.args.baseline = "ratings"
+        self.args.model_a = "override-a"
+        self.args.model_b = "override-b"
+        self.args.model_weight = 0.42
+        orig_w = dict(pipe.W)
+        orig_a, orig_b = pipe.MODEL_A, pipe.MODEL_B
+        fake_fit = {"n_rows": 10, "n_teams": 4, "hca": 2.5, "sd_m": 10.0, "sd_t": 14.0,
+                    "ng": {"BOS": 10, "NYK": 10},
+                    "att": {"BOS": 112.0, "NYK": 108.0},
+                    "dfn": {"BOS": 107.0, "NYK": 109.0}}
+        with mock.patch.object(run_live, "pick_llm", return_value=pipe.FakeLLM()), \
+                mock.patch("nba_data.ratings.PowerRatingsBaseline._fit", return_value=fake_fit), \
+                mock.patch.object(pipe, "run_snapshot", wraps=pipe.run_snapshot) as spy:
+            self.assertEqual(self._run(), 0)
+        self.assertEqual(pipe.MODEL_A, orig_a)
+        self.assertEqual(pipe.MODEL_B, orig_b)
+        self.assertEqual(pipe.W, orig_w)
+        kwargs = spy.call_args.kwargs
+        self.assertEqual(kwargs["model_a"], "override-a")
+        self.assertEqual(kwargs["model_b"], "override-b")
+        self.assertEqual(kwargs["weights"], {"p": 0.42, "spread": 0.42, "total": 0.42})
+
 
 if __name__ == "__main__":
     unittest.main()

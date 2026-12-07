@@ -545,9 +545,9 @@ home: {game.home}  away: {game.away}
 
 
 def extract_facts(llm: LLM, game: Game, as_of: datetime, injury_text: str,
-                  news: list[dict]) -> FactsA:
+                  news: list[dict], model: str | None = None) -> FactsA:
     user = build_user_a(game, as_of, injury_text, news, PLACEHOLDER_PRIOR)
-    return call_json(llm, MODEL_A, SYSTEM_A, user, FactsA, TEMP_A,
+    return call_json(llm, model or MODEL_A, SYSTEM_A, user, FactsA, TEMP_A,
                      stage="A", game_id=game.game_id, as_of=as_of)
 
 
@@ -619,13 +619,13 @@ def build_user_b(base: Baseline, market: dict, facts: FactsA, context: dict) -> 
 
 
 def review(llm: LLM, game: Game, as_of: datetime, base: Baseline, market: dict,
-           facts: FactsA, context: dict) -> list[ReviewB]:
+           facts: FactsA, context: dict, model: str | None = None) -> list[ReviewB]:
     user = build_user_b(base, market, facts, context)
     out: list[ReviewB] = []
     for i in range(N_SAMPLES_B):        # 顺序采样；需要提速可改线程池，注意限流
         print(f"[B] 采样 {i + 1}/{N_SAMPLES_B}", flush=True)
         try:
-            out.append(call_json(llm, MODEL_B, SYSTEM_B, user, ReviewB, TEMP_B,
+            out.append(call_json(llm, model or MODEL_B, SYSTEM_B, user, ReviewB, TEMP_B,
                                  stage="B", game_id=game.game_id, as_of=as_of))
         except SchemaError:             # 只容忍"内容不合规"；调用失败（401/403/网络…）照常上抛
             print(f"[B] 采样 {i + 1} 输出不合规，作废", flush=True)
@@ -675,18 +675,20 @@ class Prediction:
     adjustments: dict
 
 
-def combine(base: Baseline, adj: dict, market: dict) -> Prediction:
+def combine(base: Baseline, adj: dict, market: dict,
+            weights: dict[str, float] | None = None) -> Prediction:
+    w = weights or W
     m0, m1 = base.spread_mean, base.spread_mean + adj["spread"]
     # 让分修正按基线的分布传导到胜率，避免胜率与让分互相矛盾
     p_adj = (base.home_win_prob + adj["win_prob"]
              + norm_cdf(m1 / base.spread_sd) - norm_cdf(m0 / base.spread_sd))
     p_adj = min(max(p_adj, 0.01), 0.99)
     p_mkt, _ = devig_two_way(market["home_odds"], market["away_odds"])
-    p_final = sigmoid(PLATT_A * logit(sigmoid(W["p"] * logit(p_adj) + (1 - W["p"]) * logit(p_mkt)))
+    p_final = sigmoid(PLATT_A * logit(sigmoid(w["p"] * logit(p_adj) + (1 - w["p"]) * logit(p_mkt)))
                       + PLATT_B)                 # 先 logit 空间融合，再 Platt 校准
 
-    margin = W["spread"] * m1 + (1 - W["spread"]) * line_to_margin(market["spread_line"])
-    total = W["total"] * (base.total_mean + adj["total"]) + (1 - W["total"]) * market["total_line"]
+    margin = w["spread"] * m1 + (1 - w["spread"]) * line_to_margin(market["spread_line"])
+    total = w["total"] * (base.total_mean + adj["total"]) + (1 - w["total"]) * market["total_line"]
     return Prediction(
         home_win_prob=p_final, margin_mean=margin, margin_sd=base.spread_sd,
         total_mean=total, total_sd=base.total_sd,
@@ -729,18 +731,20 @@ SNAPSHOTS = [timedelta(hours=24), timedelta(hours=3), timedelta(minutes=90), tim
 
 
 def run_snapshot(llm: LLM, provider: DataProvider, baseline_model: BaselineModel,
-                 game: Game, as_of: datetime) -> dict:
+                 game: Game, as_of: datetime, *,
+                 model_a: str | None = None, model_b: str | None = None,
+                 weights: dict[str, float] | None = None) -> dict:
     injury_text = provider.injury_report(game, as_of)                  # ① 采集
     news = provider.news(game, as_of)
     market = provider.market(game, as_of)
     context = provider.context(game, as_of)
 
-    facts = sanitize_facts(extract_facts(llm, game, as_of, injury_text, news))   # ②③
+    facts = sanitize_facts(extract_facts(llm, game, as_of, injury_text, news, model=model_a))   # ②③
     base = baseline_model.predict(game, facts, as_of)                  # ④ 用新的出战概率重算基线
-    samples = review(llm, game, as_of, base, market, facts, context)   # ⑤
+    samples = review(llm, game, as_of, base, market, facts, context, model=model_b)   # ⑤
     adj, diag = aggregate(samples)                                     # ⑥
     diag["reasons"] = [s.no_adjustment_reason for s in samples]        # 零修正审计：逐采样原因
-    pred = combine(base, adj, market)
+    pred = combine(base, adj, market, weights=weights)
     bets = decide(pred, market)                                        # ⑦
     return {"game_id": game.game_id, "as_of": as_of.isoformat(), "baseline": asdict(base),
             "prediction": asdict(pred), "aggregation": diag, "bets": bets,
