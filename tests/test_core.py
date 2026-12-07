@@ -543,6 +543,37 @@ class TestDotenvParsing(unittest.TestCase):
         self.assertEqual(kv["B"], "bare")
         self.assertEqual(kv["C"], "1")
 
+    def test_repeated_load_does_not_false_warn(self):
+        """重复调用时变量已在环境里，不能因此误报「没有配置行」。"""
+        import contextlib
+        import io
+
+        from nba_data import dotenv as nd
+        p = tmpdb("env_rep.txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("NBA_REP_TEST_KEY=v1\n")
+        try:
+            for _ in range(3):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    nd.load_dotenv(p, override=False)
+                self.assertNotIn("[warn]", buf.getvalue())
+            self.assertEqual(os.environ.get("NBA_REP_TEST_KEY"), "v1")
+        finally:
+            os.environ.pop("NBA_REP_TEST_KEY", None)
+
+    def test_empty_file_warns(self):
+        import contextlib
+        import io
+
+        from nba_data import dotenv as nd
+        p = tmpdb("env_empty.txt")
+        open(p, "w", encoding="utf-8").write("只是一段说明文字\n没有配置\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            nd.load_dotenv(p)
+        self.assertIn("[warn]", buf.getvalue())
+
     def test_report_saved_as_env_yields_no_keys(self):
         """误把报告存成 .env：解析结果为空，调用方据此报警而不是静默。"""
         p = tmpdb("env_report.txt")

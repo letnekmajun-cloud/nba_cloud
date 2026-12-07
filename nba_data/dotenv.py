@@ -45,7 +45,7 @@ def load_dotenv(path: str | None = None, override: bool = False) -> str | None:
             path = default_path()
     if not path or not os.path.isfile(path):
         return None
-    n_keys = 0
+    parsed = 0
     for raw in _read_text(path).splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -61,9 +61,13 @@ def load_dotenv(path: str | None = None, override: bool = False) -> str | None:
             value = value[1:-1]
         elif " #" in value:                         # 未加引号时的行内注释
             value = value.split(" #", 1)[0].strip()
-        if key and (override or not os.environ.get(key)):   # 空串视为未设置
+        if not key:
+            continue
+        parsed += 1                                  # 解析到的键数（与是否写入无关）
+        if override or not os.environ.get(key):       # 空串视为未设置
             os.environ[key] = value
-            n_keys += 1
-    if n_keys == 0:
+    if parsed == 0:
+        # 注意：判据必须是「解析到几个键」，不能数「写入了几个」——
+        # 重复调用时变量早已在环境里，用写入数会误报。
         print(f"[warn] {path} 里没有 KEY=VALUE 配置行，跳过（文件放错了？）")
     return path
