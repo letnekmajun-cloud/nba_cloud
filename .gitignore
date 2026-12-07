@@ -11,6 +11,9 @@ nba.sqlite.bak-*
 # temp
 __pycache__/
 *.pyc
+# 虚拟环境（deploy/install.sh 会建在项目根，绝不能进仓库）
+.venv/
+venv/
 nba_cloud.sqlite
 nba.sqlite-shm
 nba.sqlite-wal
@@ -31,3 +34,7 @@ reports/
 run_live.lock
 dashboard/
 scripts/injury_coeff_sample.json
+# 每周复检会重写它 → 若纳入版本控制，工作区永远是脏的、update.sh 会拒绝执行
+scripts/pace_check_history.csv
+# 偏好学习文件由工具自动改写（同上：跟踪它会让工作区永远脏）
+.commandcode/
