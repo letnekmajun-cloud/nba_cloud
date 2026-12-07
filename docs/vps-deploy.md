@@ -615,6 +615,37 @@ bash deploy/update.sh
 == 6. 测试 ==            ❌ 不过就提示你回滚
 ```
 
+### 如果服务器落后很多版本 / 有本地改动
+
+`update.sh` 遇到「有未提交改动」或「本地有提交」会直接停下——这是刻意的，
+免得覆盖掉你或别人在服务器上直接改的东西。这种情况手动处理：
+
+```bash
+cd /opt/nba_forecast
+
+# 1. 先看清现状：有没有本地改动、落后多少个提交
+git status --short
+git log --oneline -3
+git fetch origin
+git log --oneline HEAD..origin/main | wc -l      # 落后几个提交
+
+# 2. 把本地改动留个底（万一要回头看）
+git diff > /tmp/local-$(date +%F).patch
+
+# 3. 确认不要了，就对齐到远程（会丢弃本地改动与本地提交）
+git reset --hard origin/main
+
+# 4. 应用数据库结构变更 —— 关键，只读连接不会建表
+.venv/bin/python collector.py status
+
+# 5. 依赖（requirements.txt 变了才有必要）
+.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install "openai>=1.0"
+
+# 6. 跑测试，应为 124 passed（Linux 上另有 1 skipped）
+.venv/bin/python -m pytest tests/ -q
+```
+
 ### 最容易踩的坑：改了表结构却"没生效"
 
 分析、面板、结算**全部用只读连接打开数据库**（`Store(..., readonly=True)`），
