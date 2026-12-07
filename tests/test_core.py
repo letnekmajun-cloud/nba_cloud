@@ -522,6 +522,35 @@ class TestPlayerBaseline(unittest.TestCase):
         self.assertEqual(loss, 0.0)
 
 
+class TestDotenvParsing(unittest.TestCase):
+    """.env 可能是 GBK（记事本另存），也可能被误存成一篇报告 —— 都不能崩。"""
+
+    def test_gbk_env_is_readable(self):
+        p = tmpdb("env_gbk.txt")
+        with open(p, "wb") as f:
+            f.write("# 中文注释\nLLM_API_KEY=abc123\nLLM_MODEL_B=gpt-6.1-terra\n"
+                    .encode("gbk"))
+        kv = pipe._parse_dotenv(__import__("pathlib").Path(p))
+        self.assertEqual(kv["LLM_API_KEY"], "abc123")
+        self.assertEqual(kv["LLM_MODEL_B"], "gpt-6.1-terra")
+
+    def test_bom_and_quotes_and_inline_comment(self):
+        p = tmpdb("env_bom.txt")
+        with open(p, "w", encoding="utf-8-sig") as f:
+            f.write('A="quoted"\nB=bare # 注释\nC=1\n')
+        kv = pipe._parse_dotenv(__import__("pathlib").Path(p))
+        self.assertEqual(kv["A"], "quoted")
+        self.assertEqual(kv["B"], "bare")
+        self.assertEqual(kv["C"], "1")
+
+    def test_report_saved_as_env_yields_no_keys(self):
+        """误把报告存成 .env：解析结果为空，调用方据此报警而不是静默。"""
+        p = tmpdb("env_report.txt")
+        with open(p, "wb") as f:
+            f.write("**预测报告 V3.6**\n数据截止：2026-12-06 07:30\n".encode("gbk"))
+        self.assertEqual(pipe._parse_dotenv(__import__("pathlib").Path(p)), {})
+
+
 class TestInjuryWafBlock(unittest.TestCase):
     """全站 403（IP 被封）不能被当成「该时刻没发布」写死负缓存。"""
 

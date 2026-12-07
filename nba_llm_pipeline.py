@@ -44,33 +44,62 @@ from typing import Literal, Optional, Protocol
 from pydantic import BaseModel, Field
 
 
+def _read_dotenv_text(path) -> str:
+    """读 .env，容忍各种编码。Windows 记事本另存可能变成 GBK/ANSI，
+    读失败就在导入期抛 UnicodeDecodeError，连 --help 都跑不了。"""
+    for enc in ("utf-8-sig", "gbk", "latin-1"):
+        try:
+            return path.read_text(encoding=enc)
+        except UnicodeDecodeError:
+            continue
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _parse_dotenv(path) -> dict:
+    """解析出 KEY=VALUE（不写环境）。语法兼容 nba_data/dotenv.py。"""
+    out: dict[str, str] = {}
+    for raw in _read_dotenv_text(path).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        elif " #" in value:                       # 未加引号时的行内注释
+            value = value.split(" #", 1)[0].strip()
+        if key:
+            out[key] = value
+    return out
+
+
 def _load_dotenv() -> None:
     """在读取下面这些配置之前加载 .env（项目根或当前工作目录）。
-    语法兼容 nba_data/dotenv.py；仅当环境变量未设置时才注入（override=False）。
+    仅当环境变量未设置时才注入（override=False）。
     注意：不能 import nba_data（它反过来 import 本模块），所以这里内联一份最小实现。"""
     import pathlib
+    seen: set = set()
     for cand in (pathlib.Path.cwd() / ".env",
                  pathlib.Path(__file__).resolve().parent / ".env"):
         if not cand.is_file():
             continue
-        with open(cand, "r", encoding="utf-8-sig") as f:   # utf-8-sig 容忍 BOM
-            for raw in f:
-                line = raw.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if line.lower().startswith("export "):
-                    line = line[7:].strip()
-                if "=" not in line:
-                    continue
-                key, _, value = line.partition("=")
-                key = key.strip()
-                value = value.strip()
-                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                    value = value[1:-1]
-                elif " #" in value:                       # 未加引号时的行内注释
-                    value = value.split(" #", 1)[0].strip()
-                if key and not os.environ.get(key):             # 空串视为未设置
-                    os.environ[key] = value
+        real = cand.resolve()
+        if real in seen:            # 从项目目录启动时两个候选是同一个文件
+            continue
+        seen.add(real)
+        kv = _parse_dotenv(cand)
+        if not kv:
+            # 常见事故：把一个报告/笔记存成了 .env。明确提示，别静默当没配。
+            print(f"[warn] {cand} 里没有 KEY=VALUE 配置行，跳过（文件放错了？）")
+            continue
+        for key, value in kv.items():
+            if not os.environ.get(key):             # 空串视为未设置
+                os.environ[key] = value
         break
 
 

@@ -24,6 +24,19 @@ def default_path() -> str:
     return os.path.join(here, ".env")
 
 
+def _read_text(path: str) -> str:
+    """容忍编码：记事本另存常把 .env 变 GBK/ANSI。读失败就在导入期抛
+    UnicodeDecodeError，整个程序连 --help 都起不来。"""
+    for enc in ("utf-8-sig", "gbk", "latin-1"):
+        try:
+            with open(path, "r", encoding=enc) as f:
+                return f.read()
+        except UnicodeDecodeError:
+            continue
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
 def load_dotenv(path: str | None = None, override: bool = False) -> str | None:
     """加载 .env 到 os.environ。成功返回实际路径，找不到返回 None（静默，不报错）。"""
     if path is None:
@@ -32,22 +45,25 @@ def load_dotenv(path: str | None = None, override: bool = False) -> str | None:
             path = default_path()
     if not path or not os.path.isfile(path):
         return None
-    with open(path, "r", encoding="utf-8-sig") as f:   # utf-8-sig 容忍记事本 BOM
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.lower().startswith("export "):
-                line = line[7:].strip()
-            if "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-                value = value[1:-1]
-            elif " #" in value:                         # 未加引号时的行内注释
-                value = value.split(" #", 1)[0].strip()
-            if key and (override or not os.environ.get(key)):   # 空串视为未设置
-                os.environ[key] = value
+    n_keys = 0
+    for raw in _read_text(path).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.lower().startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        elif " #" in value:                         # 未加引号时的行内注释
+            value = value.split(" #", 1)[0].strip()
+        if key and (override or not os.environ.get(key)):   # 空串视为未设置
+            os.environ[key] = value
+            n_keys += 1
+    if n_keys == 0:
+        print(f"[warn] {path} 里没有 KEY=VALUE 配置行，跳过（文件放错了？）")
     return path
