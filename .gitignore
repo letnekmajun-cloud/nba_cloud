@@ -38,3 +38,4 @@ scripts/injury_coeff_sample.json
 scripts/pace_check_history.csv
 # 偏好学习文件由工具自动改写（同上：跟踪它会让工作区永远脏）
 .commandcode/
+archive_*/

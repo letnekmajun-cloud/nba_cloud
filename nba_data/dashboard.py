@@ -200,6 +200,51 @@ def _strategy_lines(analysis_path: str | None) -> list[str]:
         return [f"战绩读取失败：{type(e).__name__} {e}"]
 
 
+def _ab_strategy_html(analysis_path: str | None = None,
+                      analysis_b_path: str | None = None) -> str:
+    """并列展示 A/B 两轮账本战绩；缺失库时不主动新建空文件。"""
+    try:
+        from nba_data import grading
+        arms = [
+            ("A 轮", analysis_path or grading.ANALYSIS_DB),
+            ("B 轮", analysis_b_path or grading.ANALYSIS_DB_B),
+        ]
+        rows_html = []
+        for label, db_path in arms:
+            if not db_path or not os.path.exists(db_path):
+                rows_html.append(
+                    f"<tr><td><b>{_esc(label)}</b></td><td class='num'>0 场</td>"
+                    f"<td class='tag'>暂无已结算注单</td><td class='tag'>暂无已结算注单</td></tr>"
+                )
+                continue
+            con = grading.analysis_db(db_path)
+            try:
+                n_pred = con.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
+                cells = []
+                for strat in ("value", "flat_fav"):
+                    t = grading._totals(con, strat)
+                    if t["n"]:
+                        cells.append(
+                            f"<td class='num'>{t['w']}胜{t['l']}负{t['p']}走 ｜ "
+                            f"{t['units']:+.2f}u ｜ ROI {t['roi'] * 100:+.1f}%</td>"
+                        )
+                    else:
+                        cells.append("<td class='tag'>暂无已结算注单</td>")
+            finally:
+                con.close()
+            rows_html.append(
+                f"<tr><td><b>{_esc(label)}</b></td><td class='num'>{n_pred} 场</td>"
+                f"{''.join(cells)}</tr>"
+            )
+        return (
+            "<table><tr><th>分组</th><th>预测场次</th>"
+            "<th>价值注(正期望)</th><th>热门平注(跟胜率)</th></tr>"
+            f"{''.join(rows_html)}</table>"
+        )
+    except Exception as e:
+        return f"<div class='tag'>战绩读取失败：{_esc(type(e).__name__)} {_esc(e)}</div>"
+
+
 _CSS = """
 *{box-sizing:border-box} body{margin:0;background:#f5f7fa;color:#202b3b;
  font-family:'Segoe UI',system-ui,'Microsoft YaHei',sans-serif;font-size:14px}
@@ -255,7 +300,8 @@ def _game_line(quote, home_tri: str, view_tri: str) -> str:
 
 def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
            analysis_path: str | None = None,
-           report_dirs: tuple[str, str] = ("reports", "reports_b")) -> str:
+           report_dirs: tuple[str, str] = ("reports", "reports_b"),
+           analysis_b_path: str | None = None) -> str:
     store = Store(db, readonly=True)
     con = store.con
     con.row_factory = sqlite3.Row
@@ -328,7 +374,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
         res_rows.append(f"<tr><td class='num'>{_bj(r['tipoff_utc'])}</td>"
                         f"<td>{away_txt} @ {home_txt}</td>"
                         f"<td class='num'>{r['sa']:g} - {r['sh']:g}</td></tr>")
-    strat_html = "".join(f"<div>{_esc(l)}</div>" for l in _strategy_lines(analysis_path))
+    ab_html = _ab_strategy_html(analysis_path, analysis_b_path)
 
     overview = f"""
 <section id="overview">
@@ -346,7 +392,7 @@ def render(db: str = "nba.sqlite", out_dir: str = "dashboard",
 <table><tr><th>开赛(北京)</th><th>对阵</th><th>比分(客-主)</th></tr>
 {''.join(res_rows) or '<tr><td colspan=3>暂无</td></tr>'}</table></div>
 </div>
-<div class="card"><h2>预测战绩（bet_ledger 双账本）</h2>{strat_html}</div>
+<div class="card"><h2>预测战绩（A/B 对等双账本）</h2>{ab_html}</div>
 </section>"""
 
     # ---- 每队档案 ----

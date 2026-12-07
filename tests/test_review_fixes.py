@@ -84,3 +84,90 @@ def test_grade_pending_flat_fav_when_no_value_bets_and_no_flip_duplicate():
         store.close()
         assert graded == 1
         assert [(r["strategy"], r["pick"], r["outcome"]) for r in rows] == [("flat_fav", "home", "win")]
+
+
+def test_grade_all_settles_both_a_and_b():
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(os.path.join(tmp, "nba.sqlite"))
+        db_a = os.path.join(tmp, "ana_a.sqlite")
+        db_b = os.path.join(tmp, "ana_b.sqlite")
+        tip = datetime(2026, 11, 11, 0, 0, tzinfo=timezone.utc)
+        store.upsert_game("g_ab", tip.isoformat(), "BOS", "NYK", None, None, "post", None)
+        store.upsert_result("g_ab", 115, 100)
+        store.add_market_quote("g_ab", "draftkings", (tip - timedelta(hours=3)).isoformat(),
+                               spread_line=-4.5, total_line=215.5, home_odds=1.5, away_odds=2.6)
+        bet = {"market": "moneyline", "pick": "home", "odds": 1.5, "kelly_stake_frac": 0.02}
+        as_of = (tip - timedelta(hours=2)).isoformat()
+        grading.record_prediction("g_ab", as_of, json.dumps({"bets": [bet], "prediction": {"home_win_prob": 0.7}}), path=db_a)
+        grading.record_prediction("g_ab", as_of, json.dumps({"bets": [bet], "prediction": {"home_win_prob": 0.8}}), path=db_b)
+        orig_db = grading.analysis_db
+        with mock.patch.object(grading, "ANALYSIS_DB", db_a), \
+                mock.patch.object(grading, "ANALYSIS_DB_B", db_b), \
+                mock.patch.object(grading, "analysis_db", side_effect=lambda p=db_a: orig_db(p)):
+            res = grading.grade_all(store)
+        store.close()
+        assert res == {"a": 2, "b": 2}
+
+
+def test_dashboard_renders_ab_side_by_side_without_creating_missing_db():
+    from nba_data import dashboard
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "nba.sqlite")
+        Store(db).close()
+        db_a = os.path.join(tmp, "ana_a.sqlite")
+        db_b_missing = os.path.join(tmp, "ana_b_missing.sqlite")
+        grading.record_prediction("g1", "2026-11-11T10:00:00+00:00", "{}", path=db_a)
+        out_html = dashboard.render(db, os.path.join(tmp, "dash"),
+                                    analysis_path=db_a, analysis_b_path=db_b_missing,
+                                    report_dirs=(os.path.join(tmp, "ra"), os.path.join(tmp, "rb")))
+        assert not os.path.exists(db_b_missing)
+        text = open(out_html, encoding="utf-8").read()
+        assert "预测战绩（A/B 对等双账本）" in text
+        assert "A 轮" in text and "B 轮" in text
+        assert "1 场" in text and "0 场" in text
+
+
+def test_ab_compare_margin_mae_divergence_and_ledger():
+    from scripts import ab_compare
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "nba.sqlite")
+        db_a = os.path.join(tmp, "ana_a.sqlite")
+        db_b = os.path.join(tmp, "ana_b.sqlite")
+        store = Store(db)
+        tip = datetime(2026, 11, 12, 0, 0, tzinfo=timezone.utc)
+        store.upsert_game("g_cmp", tip.isoformat(), "BOS", "NYK", None, None, "post", None)
+        store.upsert_result("g_cmp", 110, 100)  # margin = +10
+        store.add_market_quote("g_cmp", "draftkings", (tip - timedelta(hours=3)).isoformat(),
+                               spread_line=-4.0, total_line=215.5, home_odds=1.5, away_odds=2.6)
+        as_of = (tip - timedelta(hours=2)).isoformat()
+        grading.record_prediction("g_cmp", as_of, json.dumps({
+            "baseline": {"spread_mean": 6.0},
+            "prediction": {"home_win_prob": 0.7, "margin_mean": 7.0},
+            "bets": [{"market": "moneyline", "pick": "home", "odds": 1.5, "kelly_stake_frac": 0.02}],
+        }), path=db_a)
+        grading.record_prediction("g_cmp", as_of, json.dumps({
+            "baseline": {"spread_mean": 8.0},
+            "prediction": {"home_win_prob": 0.8, "margin_mean": 9.0},
+            "bets": [{"market": "moneyline", "pick": "home", "odds": 1.5, "kelly_stake_frac": 0.04}],
+        }), path=db_b)
+        grading.grade_pending(store, path=db_a)
+        grading.grade_pending(store, path=db_b)
+        store.close()
+
+        res = ab_compare.results(db)
+        preds_a = ab_compare.load(db_a, None)
+        preds_b = ab_compare.load(db_b, None)
+        import sqlite3
+        qcon = sqlite3.connect(db)
+        ma = ab_compare.arm_metrics(preds_a, res, quotes_con=qcon)
+        mb = ab_compare.arm_metrics(preds_b, res, quotes_con=qcon)
+        qcon.close()
+        assert abs(ma["margin_mae"] - 3.0) < 1e-9
+        assert abs(mb["margin_mae"] - 1.0) < 1e-9
+        assert abs(ma["divergence"] - 2.0) < 1e-9  # |6.0 - 4.0|
+        assert abs(mb["divergence"] - 4.0) < 1e-9  # |8.0 - 4.0|
+
+        la = ab_compare.ledger_metrics(db_a, {"g_cmp"}, None, "value")
+        lb = ab_compare.ledger_metrics(db_b, {"g_cmp"}, None, "value")
+        assert la["n"] == 1 and la["w"] == 1 and abs(la["roi"] - 0.5) < 1e-9
+        assert lb["n"] == 1 and lb["w"] == 1 and abs(lb["roi"] - 0.5) < 1e-9

@@ -110,12 +110,12 @@ def cmd_results(store: Store, days: int = 3) -> None:
         for d in dates[-BDL_RECENT_DAYS:]:
             n_bdl += bdl.fetch_final_scores(store, d.isoformat())
         print(f"results: BDL pass processed {n_bdl} fill(s)/check(s)")
-    # 自动对账：新比分入库后立即结算待账预测
+    # 自动对账：新比分入库后立即同步结算 A/B 待账预测
     try:
-        from nba_data.grading import grade_pending
-        n = grade_pending(store)
-        if n:
-            print(f"grading: settled {n} bet(s)")
+        from nba_data.grading import grade_all
+        res = grade_all(store)
+        if res["a"] or res["b"]:
+            print(f"grading: settled A={res['a']} B={res['b']} bet(s)")
     except Exception as e:
         print(f"grading: failed {type(e).__name__} {e}")
 

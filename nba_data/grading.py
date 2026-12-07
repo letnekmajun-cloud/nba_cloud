@@ -120,9 +120,9 @@ def _profit(stake: float, odds: float, outcome: str) -> float:
 FLAT_STAKE = 0.01   # 对照组（flat_fav）每注固定平注：1% 本金
 
 
-def grade_pending(store) -> int:
+def grade_pending(store, path: str | None = None) -> int:
     """给「已有完赛比分但尚未记账」的预测自动对账。返回本轮记账的注数。"""
-    con = analysis_db()
+    con = analysis_db() if path is None else analysis_db(path)
     con.row_factory = sqlite3.Row
     provider = StoreProvider(store)
     graded = 0
@@ -233,6 +233,13 @@ def grade_pending(store) -> int:
     con.commit()
     con.close()
     return graded
+
+
+def grade_all(store) -> dict[str, int]:
+    """同时结算 A/B 两个账本（B 库不存在时不创建空库）。"""
+    n_a = grade_pending(store)
+    n_b = grade_pending(store, path=ANALYSIS_DB_B) if os.path.exists(ANALYSIS_DB_B) else 0
+    return {"a": n_a, "b": n_b}
 
 
 def _totals(con, strategy: str = "value") -> dict:
