@@ -22,6 +22,7 @@ import collector  # noqa: E402
 import nba_llm_pipeline as pipe  # noqa: E402
 import run_live  # noqa: E402
 from nba_data import alerts, dashboard, espn, grading, merge_db, util  # noqa: E402
+from nba_data.efficiency_baseline import EfficiencyBaseline as EffBaseline  # noqa: E402
 from nba_data.player_baseline import PlayerBaseline  # noqa: E402
 from nba_data.ratings import PowerRatingsBaseline  # noqa: E402
 from nba_data.store import Store  # noqa: E402
@@ -911,6 +912,98 @@ class TestPidAlive(unittest.TestCase):
     def test_bogus_pid_is_dead(self):
         self.assertFalse(run_live._pid_alive(0))
         self.assertFalse(run_live._pid_alive(-1))
+
+
+class TestEfficiencyBaseline(unittest.TestCase):
+    """B 轮：回合数 × 攻防效率（替代原始场均得分）。"""
+
+    def _store(self):
+        store = Store(tmpdb("eff.sqlite"))
+        base = datetime(2026, 11, 1, tzinfo=timezone.utc)
+        for i in range(8):
+            gid = f"e{i}"
+            t = base + timedelta(days=i)
+            home, away = ("AAA", "BBB") if i % 2 == 0 else ("BBB", "AAA")
+            store.con.execute(
+                "INSERT INTO games(game_id, tipoff_utc, home, away, venue, status) "
+                "VALUES(?,?,?,?,?,?)", (gid, utc_iso(t), home, away, "V", "final"))
+            store.con.execute(
+                "INSERT INTO results(game_id, score_home, score_away, first_seen) "
+                "VALUES(?,?,?,?)", (gid, 110, 100, utc_iso(t + timedelta(hours=3))))
+            for team in ("AAA", "BBB"):
+                store.con.execute(
+                    """INSERT INTO team_stats(game_id, team, fga, fta, off_reb,
+                           turnovers) VALUES(?,?,?,?,?,?)""",
+                    (gid, team, 80, 20, 10, 12))
+        store.con.commit()
+        return store
+
+    def test_possessions_formula(self):
+        row = {"hfga": 80, "hfta": 20, "horeb": 10, "htov": 12,
+               "afga": 88, "afta": 11, "aoreb": 8, "atov": 11}
+        self.assertAlmostEqual(EffBaseline.possessions(row, "h"),
+                               80 + 0.44 * 20 - 10 + 12, places=3)
+        self.assertAlmostEqual(EffBaseline.possessions(row, "a"),
+                               88 + 0.44 * 11 - 8 + 11, places=3)
+
+    def test_fit_produces_ratings(self):
+        store = self._store()
+        m = EffBaseline(store)
+        f = m._fit(datetime(2026, 11, 20, tzinfo=timezone.utc))
+        store.close()
+        self.assertEqual(f["n_rows"], 8)
+        self.assertIn("AAA", f["ortg"])
+        self.assertGreater(f["L"], 90)          # 联盟每百回合得分量级
+        self.assertLess(f["L"], 130)
+        self.assertGreaterEqual(f["sd_m"], 9.0)  # 下限生效
+        self.assertGreaterEqual(f["sd_t"], 13.0)
+
+    def test_predict_returns_baseline(self):
+        store = self._store()
+        m = EffBaseline(store)
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        g = pipe.Game(game_id="e0", home="AAA", away="BBB", tipoff=tip)
+        out = m.predict(g, None, tip)
+        store.close()
+        self.assertTrue(0.05 <= out.home_win_prob <= 0.95)
+        self.assertGreater(out.total_mean, 150)
+        self.assertLess(out.total_mean, 300)
+        self.assertTrue(any("ORtg" in d for d in out.top_drivers))
+
+    def test_point_in_time_filter_excludes_future_first_seen(self):
+        """比分在 as_of 之后才入库的比赛，不能进入评级样本。"""
+        store = self._store()
+        later = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        store.con.execute(
+            "INSERT INTO games(game_id, tipoff_utc, home, away, venue, status) "
+            "VALUES(?,?,?,?,?,?)",
+            ("late", utc_iso(later - timedelta(days=5)), "AAA", "BBB", "V", "final"))
+        store.con.execute(
+            "INSERT INTO results(game_id, score_home, score_away, first_seen) "
+            "VALUES(?,?,?,?)", ("late", 120, 90, utc_iso(later + timedelta(days=1))))
+        for team in ("AAA", "BBB"):
+            store.con.execute(
+                """INSERT INTO team_stats(game_id, team, fga, fta, off_reb, turnovers)
+                   VALUES(?,?,?,?,?,?)""", ("late", team, 80, 20, 10, 12))
+        store.con.commit()
+
+        m = EffBaseline(store)
+        before = m._fit(datetime(2026, 11, 20, tzinfo=timezone.utc))["n_rows"]
+        after = m._fit(datetime(2026, 12, 2, tzinfo=timezone.utc))["n_rows"]
+        store.close()
+        self.assertEqual(before, 8)          # 未来入库的那场不算
+        self.assertEqual(after, 9)           # as_of 之后才可见
+
+    def test_injected_into_player_baseline(self):
+        store = self._store()
+        eff = EffBaseline(store)
+        pb = PlayerBaseline(store, team_model=eff, k_net=0.2)
+        tip = datetime(2026, 11, 20, 23, 0, tzinfo=timezone.utc)
+        g = pipe.Game(game_id="e0", home="AAA", away="BBB", tipoff=tip)
+        out = pb.predict(g, None, tip)
+        store.close()
+        self.assertIs(pb._team, eff)
+        self.assertTrue(0.05 <= out.home_win_prob <= 0.95)
 
 
 class TestArmStats(unittest.TestCase):

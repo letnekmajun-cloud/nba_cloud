@@ -42,12 +42,14 @@ class PlayerBaseline:
 
     def __init__(self, store: Store, lookback_days: int = 75, shrink: float = 6.0,
                  min_games: int = 6, k_net: float = K_NET,
-                 prob_temp: float = 1.0):
+                 prob_temp: float = 1.0, team_model=None):
         self.store = store
         self.k_net = k_net
         self.prob_temp = prob_temp
-        self._team = PowerRatingsBaseline(store, lookback_days, shrink, min_games,
-                                          prob_temp=prob_temp)
+        # team_model 可注入：默认用原始场均得分评级（A 轮口径），
+        # B 轮注入 EfficiencyBaseline（回合数×攻防效率）。
+        self._team = team_model or PowerRatingsBaseline(
+            store, lookback_days, shrink, min_games, prob_temp=prob_temp)
         self._cache: dict = {}
         self._full = None
 

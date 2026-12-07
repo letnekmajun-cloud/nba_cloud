@@ -156,7 +156,19 @@ def pick_baseline(store: Store, which: str, now: datetime, model_weight: float |
         print("baseline: MarketBaseline (market consensus -- never disagrees with the market)")
         return MarketBaseline(store), "MarketBaseline"
     try:
-        if which == "player":
+        if which == "efficiency":
+            # B 轮：球队评级改用「回合数 × 攻防效率」（原来用原始场均得分）。
+            # 其余参数与 A 轮一致（shrink=6、prob_temp=1、球员伤停 k_net=0.2），
+            # 这样两轮只差「评级怎么算」这一个变量。
+            from nba_data.efficiency_baseline import EfficiencyBaseline
+            model = EfficiencyBaseline(store)
+            f = model._fit(now)
+            b = PlayerBaseline(store, team_model=model, k_net=0.20)
+            print(f"baseline: EfficiencyBaseline (POSS×ORtg/DRtg, no market) "
+                  f"[{f['n_rows']} games, L={f['L']}, hca={f['hca']}, "
+                  f"sd_m={f['sd_m']}, sd_t={f['sd_t']}] + 球员伤停修正")
+            label = "EfficiencyBaseline"
+        elif which == "player":
             # B 轮：球员级伤停修正 + 离散度校准（shrink 1.0 / temp 1.7）
             # 依据 2026-11-30 回测：模型让分预测 sd 仅 3.6（实际约 14），概率被压在
             # 中点，价值注 73% 落在冷门；temp 校准后 70%+ 桶偏差 +17.4% → 0.0%
@@ -245,12 +257,14 @@ def args_acc():
                     help="可选：把分析窗口进一步收窄到未来 N 小时"
                          "（默认按北京时间规则自动定：13-23 点→24h，0-12 点→当天 14:00 前）")
     ap.add_argument("--game-id", help="只处理指定 ESPN event id")
-    ap.add_argument("--baseline", choices=["ratings", "player", "market"],
+    ap.add_argument("--baseline", choices=["ratings", "player", "efficiency", "market"],
                     default=None,
-                    help="ratings=A 轮老办法；player=B 轮球员级伤停修正；market=盘口占位")
+                    help="ratings=A 轮老办法（原始场均得分）；"
+                         "efficiency=B 轮（回合数×攻防效率）；"
+                         "player=旧 B 轮（球员伤停+离散度）；market=盘口占位")
     ap.add_argument("--arm", choices=["a", "b"], default="a",
-                    help="实验分组：a=主报告（06:32，老参数）；"
-                         "b=实验组（同时点，离散度校准+球员修正），"
+                    help="实验分组：a=主报告（07:02，原始场均得分评级）；"
+                         "b=实验组（同时点，回合数×攻防效率评级），"
                          "报告/结果文件与 A 完全隔离")
     ap.add_argument("--model-a", default=None,
                     help="覆盖抽取模型（仅本次运行；默认取 .env 的 MODEL_A）")
@@ -323,7 +337,7 @@ def _run(args: argparse.Namespace) -> int:
     # A/B 实验分组：B 轮默认球员级基线，且报告/结果/预测库全部分文件隔离
     arm = getattr(args, "arm", "a")
     if args.baseline is None:
-        args.baseline = "player" if arm == "b" else "ratings"
+        args.baseline = "efficiency" if arm == "b" else "ratings"
     if arm == "b" and args.out == "results.jsonl":
         args.out = "results_b.jsonl"
     baseline, baseline_label = pick_baseline(store, args.baseline, now, args.model_weight)
