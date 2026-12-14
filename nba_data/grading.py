@@ -283,18 +283,23 @@ def summary_ascii(store=None) -> str:
 
 
 def arm_stats(path: str) -> dict | None:
-    """某一轮（A/B）的判定指标：概率离散度 + 累计 ROI。
+    """某一轮（A/B）的判定指标：概率离散度 + 让分 MAE + 累计 ROI。
 
-    A/B 的判定口径就是这两个——不看 Brier：要检出回测里 0.006 量级的 Brier
+    A/B 的判定口径看后两个——不看 Brier：要检出回测里 0.006 量级的 Brier
     差异需要上万场样本，一个赛季只有 ~1230 场，这个指标给不出答案。
     离散度是确定性的（不受抽样噪声影响），ROI 虽然噪声大但需要 ≥100 注才有意义。
+
+    让分 MAE 是「评级算法」这类实验真正的作用面：A/B 两轮只差评级时，
+    差异一定落在让分/总分的估计精度上，而不是胜负概率（那个被 80% 市场权重
+    压平了，两轮几乎一致）。
     """
     if not os.path.exists(path):
         return None
     con = analysis_db(path)
     con.row_factory = sqlite3.Row
     ps: list[float] = []
-    for r in con.execute("SELECT machine_json FROM predictions"):
+    margins: dict[str, float] = {}
+    for r in con.execute("SELECT game_id, machine_json FROM predictions"):
         try:
             j = json.loads(r["machine_json"])
         except (ValueError, TypeError):
@@ -302,10 +307,32 @@ def arm_stats(path: str) -> dict | None:
         p = (j.get("baseline") or {}).get("home_win_prob")
         if isinstance(p, (int, float)):
             ps.append(float(p))
+        m = (j.get("prediction") or {}).get("margin_mean")
+        if isinstance(m, (int, float)):
+            margins[r["game_id"]] = float(m)
     t = _totals(con, "value")
     con.close()
     sd = statistics.pstdev(ps) if len(ps) >= 2 else None
-    return dict(n_pred=len(ps), sd=sd,
+
+    # 让分 MAE：融合后的 margin 与实际净胜对比（需 nba.sqlite 的比分）
+    data_db = os.getenv("NBA_DATA_DB", "nba.sqlite")
+    mae_margin = None
+    n_margin = 0
+    if margins and os.path.exists(data_db):
+        try:
+            dc = sqlite3.connect(f"file:{data_db}?mode=ro", uri=True)
+            rows = dc.execute(
+                "SELECT game_id, score_home, score_away FROM results "
+                "WHERE score_home IS NOT NULL").fetchall()
+            dc.close()
+            errs = [abs(margins[g] - (h - a)) for g, h, a in rows if g in margins]
+            if errs:
+                mae_margin = statistics.mean(errs)
+                n_margin = len(errs)
+        except sqlite3.Error:
+            pass
+
+    return dict(n_pred=len(ps), sd=sd, mae_margin=mae_margin, n_margin=n_margin,
                 strong=sum(1 for p in ps if abs(p - 0.5) >= 0.25),
                 lo=min(ps) if ps else None, hi=max(ps) if ps else None,
                 n=t["n"], w=t["w"], l=t["l"], units=t["units"],
@@ -336,11 +363,16 @@ def weekly_report_text() -> str:
             return "—"
         return fmt.format(st[key]) + suffix
 
-    lines.append("\n### A/B 两条线（判定口径：离散度 + 累计 ROI，**不看 Brier**）")
+    lines.append("\n### A/B 两条线（判定口径：让分 MAE + 离散度 + 累计 ROI，**不看 Brier**）")
     lines.append("")
-    lines.append("| 指标 | A 轮（老参数） | B 轮（实验） |")
+    lines.append("| 指标 | A 轮（原始场均） | B 轮（回合效率） |")
     lines.append("|---|---|---|")
     lines.append(f"| 预测场次 | {_g(a_st, 'n_pred', '{:d}')} | {_g(b_st, 'n_pred', '{:d}')} |")
+    # 让分 MAE 是「评级算法」实验真正的作用面：两轮只差评级，差异必然落在
+    # 让分/总分的估计精度上（胜负概率被 80% 市场权重压平，两轮几乎一致）。
+    lines.append(f"| **让分 MAE**（融合后，已结算 n={_g(a_st, 'n_margin', '{:d}')}） | "
+                 f"{_g(a_st, 'mae_margin', '{:.2f}')} | "
+                 f"{_g(b_st, 'mae_margin', '{:.2f}')} |")
     lines.append(f"| **概率离散度 sd** | {_g(a_st, 'sd', '{:.4f}')} | "
                  f"{_g(b_st, 'sd', '{:.4f}')} |")
     lines.append(f"| 概率范围 | "

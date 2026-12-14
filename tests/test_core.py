@@ -1031,6 +1031,37 @@ class TestArmStats(unittest.TestCase):
     def test_missing_db_returns_none(self):
         self.assertIsNone(grading.arm_stats(tmpdb("nope.sqlite")))
 
+    def test_margin_mae_against_results(self):
+        """让分 MAE 是「评级算法」实验的作用面，必须能从库算出来。"""
+        adb = tmpdb("mm.sqlite")
+        ddb = tmpdb("mm_data.sqlite")
+        data = Store(ddb)
+        data.con.execute("INSERT INTO results(game_id, score_home, score_away) "
+                         "VALUES(?,?,?)", ("g1", 110, 100))   # 实际净胜 10
+        data.con.commit()
+        data.close()
+
+        con = grading.analysis_db(adb)
+        con.execute("INSERT INTO predictions(game_id, as_of, machine_json, saved_at) "
+                    "VALUES(?,?,?,?)",
+                    ("g1", "t", json.dumps({
+                        "baseline": {"home_win_prob": 0.7},
+                        "prediction": {"margin_mean": 12.0,   # 预测净胜 12 → 误差 2
+                                       "home_win_prob": 0.66}}), "t"))
+        con.commit()
+        con.close()
+
+        with mock.patch.dict(os.environ, {"NBA_DATA_DB": ddb}):
+            st = grading.arm_stats(adb)
+        self.assertEqual(st["n_pred"], 1)
+        self.assertEqual(st["n_margin"], 1)
+        self.assertAlmostEqual(st["mae_margin"], 2.0, places=3)
+        # 未结算的比赛不该进 MAE
+        with mock.patch.dict(os.environ, {"NBA_DATA_DB": tmpdb("empty.sqlite")}):
+            st2 = grading.arm_stats(adb)
+        self.assertEqual(st2["n_margin"], 0)
+        self.assertIsNone(st2["mae_margin"])
+
 
 class TestCollectorAlerts(unittest.TestCase):
     """连击告警必须按「轮」计数；弹窗不得阻塞采集进程。"""
