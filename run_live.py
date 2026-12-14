@@ -41,6 +41,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import nba_llm_pipeline as pipe
 import ctypes
+import sqlite3
 from nba_data.baseline import MarketBaseline
 from nba_data.provider import MarketDataMissing, StoreProvider
 from nba_data.ratings import NotEnoughData, PowerRatingsBaseline
@@ -311,7 +312,24 @@ def _data_ts(store) -> dict:
             "SELECT value FROM meta WHERE key='last_collect'").fetchone()
         mk_ts = store.con.execute("SELECT MAX(fetched_at) FROM market_quotes").fetchone()[0]
         inj_ts = store.con.execute("SELECT MAX(report_ts) FROM injury_reports").fetchone()[0]
-        return {"last_collect": lc[0] if lc else None, "quotes": mk_ts, "injuries": inj_ts}
+        # 官方 PDF 被封时：报告里得显示真正用的伤停来源（ESPN 兜底）的时间，
+        # 否则「伤停报告 12-03」会让人以为今天用的是 11 天前的名单。
+        espn_inj_ts = None
+        try:
+            espn_inj_ts = store.con.execute(
+                "SELECT MAX(fetched_at) FROM game_details "
+                "WHERE injuries_json IS NOT NULL "
+                "AND injuries_json NOT IN ('', '[]')").fetchone()[0]
+        except sqlite3.Error:
+            pass
+        blocked = None
+        try:
+            blocked = store.meta("inj_blocked_until") or None
+        except Exception:
+            pass
+        return {"last_collect": lc[0] if lc else None, "quotes": mk_ts,
+                "injuries": inj_ts, "injuries_espn": espn_inj_ts,
+                "inj_blocked": blocked}
     except Exception:
         return {}
 

@@ -56,7 +56,17 @@ def render_game_report(result: dict, market: dict | None, game, meta: dict) -> s
         ts_bits.append(f"盘口报价 {market['move_log'][-1]['time']}（ET，本场最新）")
     dt_ts = meta.get("data_ts") or {}
     if dt_ts.get("injuries"):
-        ts_bits.append(f"伤停报告 {_bj(dt_ts['injuries'])}（北京）")
+        if dt_ts.get("inj_blocked") or (
+                dt_ts.get("injuries_espn")
+                and str(dt_ts["injuries_espn"]) > str(dt_ts["injuries"])):
+            # 官方 PDF 停更（被封禁）时，别让「伤停报告 12-03」冒充今天的名单：
+            # 标明真正生效的来源是 ESPN 兜底及其时间。
+            extra = ""
+            if dt_ts.get("injuries_espn"):
+                extra = f"｜伤停(ESPN 兜底) {_bj(dt_ts['injuries_espn'])}（北京）"
+            ts_bits.append(f"官方伤停 PDF 停更于 {_bj(dt_ts['injuries'])}（北京）{extra}")
+        else:
+            ts_bits.append(f"伤停报告 {_bj(dt_ts['injuries'])}（北京）")
     if dt_ts.get("quotes"):
         ts_bits.append(f"盘口快照 {_bj(dt_ts['quotes'])}（北京）")
     if dt_ts.get("last_collect"):
