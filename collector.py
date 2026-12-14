@@ -194,9 +194,9 @@ def inspect_espn_injuries(summary: dict) -> tuple[int, int, list[dict]]:
 # 决定性判据：去取一份必定已发布的历史报告，它要是也 403 才认定是封禁。
 BLOCK_403_STREAK = 3
 
-# 确认被封后进入「观察期」：这段时间完全不探测 nba.com。
-# 两个原因：① 继续打只会加重 Akamai 的判定、拖缓解封；
-#          ② 每轮都探测会让告警连击一直涨，变成噪音。
+# 官方 PDF 不可用（nba.com 返回 403）后进入「降级态」：伤停长期改用 ESPN 兜底。
+# 仍保留周期性复检（默认 48 小时）：万一解封，下一次复检会自动切回官方源。
+# 不复检的原因是 ① 继续打只会加重 Akamai 判定；② 每轮探测会让告警连击一直涨。
 BLOCK_RETRY_HOURS = 48
 
 # 一份肯定存在过的历史报告（前一天 17:00 版，官方每日申报截止点）
@@ -222,8 +222,9 @@ def cmd_injuries(store: Store, force: bool = False) -> None:
     et = et_now()
     now_iso = utc_iso(_now())
 
-    # ---- 封禁观察期：跳过探测，伤停自动走 ESPN 兜底（provider.injury_report）----
+    # ---- 降级态：官方 PDF 不可用，伤停走 ESPN 兜底（provider.injury_report）----
     until_raw = store.meta(BLOCK_META)
+    was_blocked = bool(until_raw)     # 之前已在降级态 → 这次是例行复检，不再通知
     if until_raw and not force:
         try:
             until = parse_iso(until_raw)
@@ -231,9 +232,9 @@ def cmd_injuries(store: Store, force: bool = False) -> None:
             until = None
         if until and until > _now():
             left = until - _now()
-            print(f"injuries: nba.com 处于封禁观察期（至 {until_raw}，"
-                  f"剩 {left.total_seconds() / 3600:.1f} 小时），本轮不探测；"
-                  f"伤停使用 ESPN 兜底。强制重试：collector.py injuries --force")
+            print(f"injuries: 官方伤停 PDF 不可用（nba.com 403），伤停使用 ESPN 兜底；"
+                  f"约 {left.total_seconds() / 3600:.0f} 小时后自动复检官方源"
+                  f"（{until_raw}）。立即复检：collector.py injuries --force")
             return
 
     found = 0
@@ -289,27 +290,38 @@ def cmd_injuries(store: Store, force: bool = False) -> None:
         print(f"  report {day} {stamp}: {n} new row(s) of {len(rows)}")
 
     if blocked:
-        # 进入观察期：一段时间内不再探测，也绝不写负缓存（否则解封后这些时点
-        # 会被永久跳过，伤停数据静默停留在旧版本）。
+        # 进入降级态：官方 PDF 长期不可用，改走 ESPN；也绝不写负缓存
+        # （否则解封后这些时点会被永久跳过，伤停数据静默停留在旧版本）。
         until = utc_iso(_now() + timedelta(hours=BLOCK_RETRY_HOURS))
         store.set_meta(BLOCK_META, until)
-        msg = (f"nba.com 拒绝本机访问（Akamai WAF，连历史报告也 403）。\n"
-               f"已停止探测，{BLOCK_RETRY_HOURS} 小时后自动重试（{until}）。\n"
-               f"期间伤停改用 ESPN 兜底，报告里会标注 [via ESPN]。")
-        _fail("injuries", "nba.com 全站 403（Akamai WAF 按源 IP 封禁）："
-                          f"进入 {BLOCK_RETRY_HOURS} 小时观察期，期间用 ESPN 兜底")
-        try:
-            from nba_data import notify
-            notify.send("NBA 伤停源被封锁，已切 ESPN 兜底", msg)
-        except Exception as e:      # 通知失败不影响采集
-            print(f"  (notify failed: {type(e).__name__} {e})")
+        if was_blocked:
+            # 长期降级：例行复检仍失败，只静默续期，不再每 48 小时推送一次
+            print(f"injuries: 官方源复检仍 403，降级继续（下次复检 {until}）；"
+                  f"伤停仍走 ESPN 兜底")
+        else:
+            msg = (f"nba.com 拒绝本机访问（Akamai WAF，连历史报告也 403）。\n"
+                   f"伤停已改用 ESPN 兜底（报告里标注 [via ESPN]）。\n"
+                   f"此后按长期降级处理，{BLOCK_RETRY_HOURS} 小时自动复检官方源，"
+                   f"解封会自动切回。")
+            _fail("injuries", "官方伤停 PDF 不可用（nba.com 403），"
+                              "伤停改用 ESPN 兜底")
+            try:
+                from nba_data import notify
+                notify.send("官方伤停源不可用，伤停改用 ESPN 兜底", msg)
+            except Exception as e:      # 通知失败不影响采集
+                print(f"  (notify failed: {type(e).__name__} {e})")
     else:
         for key in miss_candidates:
             store.set_meta(key, "miss")
-        # 能拿到 PDF 说明已解封：清掉观察期标记
+        # 能拿到 PDF 说明已解封：清掉降级标记，并通知一次恢复
         if store.meta(BLOCK_META):
             store.set_meta(BLOCK_META, "")
-            print("injuries: nba.com 已恢复，观察期标记已清除")
+            print("injuries: nba.com 已恢复，切回官方 PDF（降级标记已清除）")
+            try:
+                from nba_data import notify
+                notify.send("官方伤停源已恢复", "nba.com 伤停 PDF 恢复可访问，已切回官方源。")
+            except Exception as e:
+                print(f"  (notify failed: {type(e).__name__} {e})")
     print(f"injuries: ingested {found} report(s)")
 
 
@@ -473,8 +485,8 @@ def cmd_status(store: Store) -> None:
     print(f"injury cache:   {n_ok} ingested / {n_miss} missing")
     blocked_until = store.meta(BLOCK_META)
     if blocked_until:
-        print(f"injury source:  ⚠️ nba.com 封禁观察期（至 {blocked_until}），"
-              f"无官方报告时尝试 ESPN 兜底（可用性见下方）")
+        print(f"injury source:  ESPN 兜底（官方 PDF 不可用：nba.com 403；"
+              f"下次自动复检 {blocked_until}）")
     else:
         print("injury source:  nba.com 官方 PDF")
     health = store.meta("espn_injury_health")
@@ -497,7 +509,7 @@ def main() -> None:
     ap.add_argument("--results-days", type=int, default=3,
                     help="results 命令回填的天数（首次建仓用 --results-days 45）")
     ap.add_argument("--force", action="store_true",
-                    help="injuries：忽略封禁观察期，强制探测一次（手动确认是否解封）")
+                    help="injuries：忽略自动复检间隔，立即探测官方源一次（手动确认是否解封）")
     args = ap.parse_args()
 
     store = Store(args.db)

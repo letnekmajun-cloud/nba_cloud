@@ -719,24 +719,28 @@ git reset --hard <更新前的提交>
 Akamai 按源 IP 封了 nba.com 时（`probe_sources.py` 第一项 403），系统会自动降级，
 **不需要人工干预**：
 
-1. 检测到连历史报告也 403 → 写入观察期（`meta.inj_blocked_until` = 现在 + 48 小时）
-2. 观察期内**完全不访问 nba.com**（继续打只会加重封禁，也避免告警刷屏）
-3. 期间伤停自动改用 ESPN（`provider.injury_report` 的兜底分支），
+1. 检测到连历史报告也 403 → 写入降级标记（`meta.inj_blocked_until` = 现在 + 48 小时）
+2. 降级期内**不访问 nba.com**（继续打只会加重封禁，也避免告警刷屏）
+3. 伤停自动改用 ESPN（`provider.injury_report` 的兜底分支），
    报告里每条带 `[via ESPN]`，A/B 看得到来源降级
-4. 48 小时后自动重试一次；仍失败就再进 48 小时观察期，并推送通知
+4. 48 小时后自动复检一次官方源；仍失败就再延 48 小时（**这就是长期降级态**）
+
+> 2026-12-04 起本机 IP 被封，到 12-14 仍 403，已按**长期降级**接受：
+> 伤停长期走 ESPN 兜底，48 小时自动复检只是"万一解封能自动切回"的保险，
+> 不再是等它恢复的临时措施。
 
 随时查看当前状态：
 
 ```bash
 .venv/bin/python collector.py status
-# injury source:  ⚠️ nba.com 封禁观察期（至 ...），当前伤停走 ESPN 兜底
+# injury source:  ESPN 兜底（官方 PDF 不可用：nba.com 403；下次自动复检 ...）
 ```
 
 想提前确认是否解封（会真实请求一次 nba.com）：
 
 ```bash
 .venv/bin/python scripts/probe_sources.py        # 只看，不改状态
-.venv/bin/python collector.py injuries --force   # 强制探测；若通了会自动清除观察期
+.venv/bin/python collector.py injuries --force   # 立即探测；若通了会自动切回官方 PDF
 ```
 
 **代价**：官方 PDF 是 T1（含 Questionable/Doubtful/Probable 细分与申报时点），

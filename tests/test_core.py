@@ -670,6 +670,42 @@ class TestInjuryWafBlock(unittest.TestCase):
         collector.cmd_injuries(self.store, force=True)
         self.assertEqual(len(calls), 1)
 
+    def test_recheck_failure_extends_degraded_state_silently(self):
+        """长期降级：48 小时复检仍 403 只静默续期，不再每两天推送一次。"""
+        collector.injpdf.probe_reports = lambda et: self._probes(4)
+
+        def boom(url):
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+        collector.injpdf.fetch_pdf = boom
+        # 首次进入降级：要通知一次
+        with mock.patch("nba_data.notify.send") as n1:
+            collector.cmd_injuries(self.store)
+        self.assertTrue(n1.called, "首次降级应通知一次")
+        self.assertTrue(self.store.meta(collector.BLOCK_META))
+
+        # 模拟 48 小时后窗口过期，复检仍失败
+        self.store.set_meta(collector.BLOCK_META, "2020-01-01T00:00:00+00:00")
+        with mock.patch("nba_data.notify.send") as n2:
+            collector.cmd_injuries(self.store)
+        self.assertFalse(n2.called, "例行复检失败不应重复通知")
+        self.assertNotEqual(self.store.meta(collector.BLOCK_META),   # 已续期
+                            "2020-01-01T00:00:00+00:00")
+
+    def test_recovery_clears_degraded_and_notifies_once(self):
+        """官方源恢复：清掉降级标记并通知一次。"""
+        self.store.set_meta(collector.BLOCK_META, "2020-01-01T00:00:00+00:00")
+        collector.injpdf.probe_reports = lambda et: self._probes(1)
+        collector.injpdf.fetch_pdf = lambda url: b"pdf"
+        collector.injpdf.parse_pdf = lambda data: [
+            {"team": "BOS", "player": "X", "status": "Out", "reason": ""}]
+        with mock.patch("nba_data.notify.send") as n:
+            with mock.patch("nba_data.store.Store.add_injury_rows", return_value=1):
+                collector.cmd_injuries(self.store)
+        self.assertEqual(self.store.meta(collector.BLOCK_META), "")
+        self.assertTrue(n.called, "恢复时应通知一次")
+        self.assertIn("恢复", n.call_args[0][0] if n.call_args[0] else "")
+
     def test_single_403_with_success_still_cached(self):
         """站点可达时的个别 403 仍是「该时刻没发布」，照常缓存。"""
         from datetime import timedelta
