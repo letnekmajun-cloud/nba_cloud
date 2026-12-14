@@ -319,6 +319,14 @@ def weekly_report_text() -> str:
     lines: list[str] = []
     lines.append(f"# 预测账本周报（生成 {utc_iso(datetime.now(UTC))[:10]}）")
 
+    # 小样本提示必须放最前面：放在末尾会出现「以下结论」但下面什么都没有，
+    # 而上面的 ROI/Brier 判定照样被当真。
+    _vt = _totals(con, "value")
+    SMALL_SAMPLE = 30
+    if _vt["n"] < SMALL_SAMPLE:
+        lines.append(f"\n> ⚠️ **样本 {_vt['n']} 注 < {SMALL_SAMPLE}**：本报告里所有 "
+                     f"ROI / Brier 对比仅供流水线校准，**不作策略解读**。")
+
     # ---- A/B 两条线：这是"哪条线更好"的正式判定口径 ----
     a_st = arm_stats(ANALYSIS_DB)
     b_st = arm_stats(ANALYSIS_DB_B)
@@ -449,11 +457,17 @@ def weekly_report_text() -> str:
                 briers[key] = b
                 lines.append(f"| {label} | {len(tri[key])} | {b:.4f} |")
         if "fuse" in briers and "mkt" in briers:
+            n_tri = len(tri["fuse"])
             delta = briers["fuse"] - briers["mkt"]
-            verdict = ("融合优于纯市场" if delta < -0.002
-                       else "融合与纯市场相当" if abs(delta) <= 0.002
-                       else "融合劣于纯市场（独立观点在稀释后仍在拖累）")
-            lines.append(f"\n> 判定：{verdict}（Δ={delta:+.4f}）。此表是融合权重校准的依据。")
+            if n_tri < SMALL_SAMPLE:
+                lines.append(f"\n> 判定：**样本不足**（n={n_tri} < {SMALL_SAMPLE}），"
+                             f"不作融合权重解读；Δ={delta:+.4f} 仅记录。")
+            else:
+                verdict = ("融合优于纯市场" if delta < -0.002
+                           else "融合与纯市场相当" if abs(delta) <= 0.002
+                           else "融合劣于纯市场（独立观点在稀释后仍在拖累）")
+                lines.append(f"\n> 判定：{verdict}（Δ={delta:+.4f}）。"
+                             f"此表是融合权重校准的依据。")
 
     # ---- 推断首发命中率（赛后用 boxscore 实际首发打分） ----
     ls = con.execute("""SELECT COUNT(*) n, SUM(hit) h, SUM(total) t,
@@ -485,8 +499,6 @@ def weekly_report_text() -> str:
         """SELECT COALESCE(mode,'?') k, COUNT(*) n, ROUND(SUM(profit),2) units,
                ROUND(SUM(stake),2) risked FROM bet_ledger WHERE strategy='value' GROUP BY k"""))
 
-    if t["n"] < 30:
-        lines.append("\n> ⚠️ 样本 <30 注：以下结论仅供校准流水线，不作策略解读。")
     con.close()
     return "\n".join(lines)
 
